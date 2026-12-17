@@ -41,7 +41,7 @@ fn chime() -> Vec<u8> {
         let t = i as f32 / RATE as f32;
         let phase = std::f32::consts::TAU * 880.0 * t;
         let envelope = (t / 0.006).min(1.) * (1. - i as f32 / (SAMPLES - 1) as f32).powi(2);
-        let value = 6400. * envelope * (phase.sin() + 0.3 * (phase * 1.5).sin());
+        let value = 12800. * envelope * (phase.sin() + 0.3 * (phase * 1.5).sin());
         wav.extend((value as i16).to_le_bytes());
     }
     wav
@@ -50,7 +50,7 @@ fn chime() -> Vec<u8> {
 #[cfg(target_os = "macos")]
 fn play_once() -> bool {
     std::process::Command::new("/usr/bin/afplay")
-        .args(["-t", "0.2", "-v", "0.4", "/System/Library/Sounds/Tink.aiff"])
+        .args(["-t", "0.2", "-v", "0.8", "/System/Library/Sounds/Tink.aiff"])
         .status()
         .is_ok_and(|s| s.success())
 }
@@ -66,7 +66,12 @@ fn short_pcm_has_silent_edges() {
     assert_eq!(w.len(), 44 + 3840 * 2);
     assert_eq!(&w[44..46], &[0, 0]);
     assert_eq!(&w[w.len() - 2..], &[0, 0]);
-    assert!(w[46..].iter().any(|v| *v != 0));
+    let peak = w[44..]
+        .chunks_exact(2)
+        .map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs())
+        .max()
+        .unwrap();
+    assert!((12000..i16::MAX as u16).contains(&peak));
 }
 
 #[cfg(windows)]
