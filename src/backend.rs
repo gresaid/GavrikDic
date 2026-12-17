@@ -111,7 +111,7 @@ pub enum Cmd {
     Export(i64, usize, PathBuf, bool, bool),
 }
 
-fn clock(ms: u64) -> String {
+pub(crate) fn clock(ms: u64) -> String {
     let s = ms / 1000;
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }

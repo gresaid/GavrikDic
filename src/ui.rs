@@ -43,7 +43,12 @@ impl App {
         let p = progress.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.notice.clear();
-        self.transfer_start = None;
+        let base = if source.is_some() {
+            0
+        } else {
+            downloaded_bytes(&models::MODELS[index])
+        };
+        self.transfer_start = Some((std::time::Instant::now(), base));
         std::thread::spawn(move || {
             let result = models::install(index, &model_dir(), source.as_deref(), &c, |n| {
                 p.store(n, Ordering::Relaxed)
@@ -98,11 +103,11 @@ impl eframe::App for App {
                 ui.label(RichText::new("Локальная транскрибация").weak());
                 ui.add_space(22.0);
                 for (index, title) in [
-                    "＋  Новая транскрибация",
-                    "◷  Очередь",
-                    "▤  История",
-                    "◇  Модели",
-                    "⚙  Настройки",
+                    "Новая транскрибация",
+                    "Очередь",
+                    "История",
+                    "Модели",
+                    "Настройки",
                 ]
                 .iter()
                 .enumerate()
@@ -116,7 +121,7 @@ impl eframe::App for App {
                     } else {
                         title.to_string()
                     };
-                    if ui.selectable_label(self.page == index, text).clicked() {
+                    if navigation(ui, index, &text, self.page == index).clicked() {
                         self.page = index;
                         self.selected = None;
                     }
@@ -437,7 +442,7 @@ impl App {
         }
     }
     fn result(&mut self, ui: &mut egui::Ui, j: &Job, s: &mut Settings) {
-        if ui.button("← К истории").clicked() {
+        if ui.button("К истории").clicked() {
             self.selected = None;
         }
         ui.heading(j.path.file_name().unwrap_or_default().to_string_lossy());
@@ -568,6 +573,12 @@ impl App {
                 if let Some((_, cancel, p)) = self.download.as_ref().filter(|(idx, _, _)| *idx == i)
                 {
                     let bytes = p.load(Ordering::Relaxed);
+                    if self
+                        .transfer_start
+                        .is_some_and(|(_, baseline)| bytes > 0 && bytes < baseline)
+                    {
+                        self.transfer_start = None;
+                    }
                     let (start, base) = *self
                         .transfer_start
                         .get_or_insert((std::time::Instant::now(), bytes));
@@ -577,9 +588,9 @@ impl App {
                     } else if secs > 0.5 && bytes > base {
                         let speed = (bytes - base) as f64 / secs;
                         ui.weak(format!(
-                            "{:.1} МБ/с · Осталось ≈ {} с",
+                            "{:.1} МБ/с · Осталось ≈ {}",
                             speed / 1e6,
-                            ((m.bytes - bytes) as f64 / speed).ceil()
+                            download_eta(m.bytes.saturating_sub(bytes), speed)
                         ));
                     }
                     ui.add(
@@ -636,9 +647,20 @@ impl App {
                         });
                     }
                 } else {
+                    let saved = downloaded_bytes(m);
+                    let action = if saved > 0 {
+                        ui.weak(format!(
+                            "Сохранено {:.1} из {:.1} МБ",
+                            saved as f64 / 1e6,
+                            m.bytes as f64 / 1e6
+                        ));
+                        "Продолжить загрузку"
+                    } else {
+                        "Скачать"
+                    };
                     ui.add_enabled_ui(self.download.is_none(), |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            if primary(ui, "Скачать", true) {
+                            if primary(ui, action, true) {
                                 self.install(i, None);
                             }
                             if ui.button("Импортировать файл").clicked() {
@@ -725,4 +747,112 @@ fn primary(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
             .min_size(egui::vec2(105., 32.)),
     )
     .clicked()
+}
+
+fn downloaded_bytes(model: &models::Model) -> u64 {
+    model_dir()
+        .join(model.partial_name())
+        .metadata()
+        .map(|m| m.len())
+        .ok()
+        .filter(|n| *n <= model.bytes)
+        .unwrap_or(0)
+}
+
+fn download_eta(remaining: u64, bytes_per_sec: f64) -> String {
+    let seconds = (remaining as f64 / bytes_per_sec).ceil() as u64;
+    clock(seconds.saturating_mul(1000))
+}
+
+#[test]
+fn download_time_rounds_up_and_does_not_wrap_at_midnight() {
+    assert_eq!(download_eta(1, 100.), "00:00:01");
+    assert_eq!(download_eta(600, 10.), "00:01:00");
+    assert_eq!(download_eta(36610, 10.), "01:01:01");
+    assert_eq!(download_eta(90000, 1.), "25:00:00");
+}
+
+fn navigation(ui: &mut egui::Ui, index: usize, title: &str, selected: bool) -> egui::Response {
+    use egui::{Shape, Stroke, pos2, vec2};
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let width = ui.available_width().max(
+        ui.painter()
+            .layout_no_wrap(title.into(), font.clone(), ui.visuals().text_color())
+            .size()
+            .x
+            + 44.,
+    );
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 34.), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, title)
+    });
+    let style = ui.style().interact_selectable(&response, selected);
+    let painter = ui.painter();
+    if selected || response.hovered() || response.has_focus() {
+        painter.rect_filled(rect, 8., style.weak_bg_fill);
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            8.,
+            ui.visuals().selection.stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    let color = style.text_color();
+    let y = rect.center().y;
+    painter.text(
+        pos2(rect.left() + 35., y),
+        egui::Align2::LEFT_CENTER,
+        title,
+        font,
+        color,
+    );
+    // Logical points scale with the display, independently of installed fonts.
+    let center = pos2(rect.left() + 18., y);
+    let stroke = Stroke::new(1.6, color);
+    let point = |x: f32, y: f32| center + vec2(x, y);
+    let line = |coords: &[(f32, f32)]| {
+        painter.add(Shape::line(
+            coords.iter().map(|&(x, y)| point(x, y)).collect(),
+            stroke,
+        ));
+    };
+    match index {
+        0 => {
+            line(&[(-7., 0.), (7., 0.)]);
+            line(&[(0., -7.), (0., 7.)]);
+        }
+        1 => {
+            for dy in [-5., 0., 5.] {
+                painter.circle_filled(point(-6., dy), 1.2, color);
+                line(&[(-2., dy), (7., dy)]);
+            }
+        }
+        2 => {
+            let arc = (0..=32)
+                .map(|i| {
+                    let angle = 3.6 + i as f32 * 5.55 / 32.;
+                    point(angle.cos() * 7., angle.sin() * 7.)
+                })
+                .collect();
+            painter.add(Shape::line(arc, stroke));
+            line(&[(-7., -7.), (-7., -2.5), (-2.5, -2.5)]);
+            line(&[(0., -4.), (0., 0.), (3., 2.)]);
+        }
+        3 => {
+            line(&[(-8., -3.), (0., -7.), (8., -3.), (0., 1.), (-8., -3.)]);
+            for dy in [0., 3.] {
+                line(&[(-8., dy), (0., dy + 4.), (8., dy)]);
+            }
+        }
+        _ => {
+            for (dy, x) in [(-5., -3.), (0., 3.), (5., -1.)] {
+                line(&[(-8., dy), (x - 2., dy)]);
+                line(&[(x + 2., dy), (8., dy)]);
+                painter.circle_stroke(point(x, dy), 1.9, stroke);
+            }
+        }
+    }
+    response
 }

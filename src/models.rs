@@ -23,6 +23,12 @@ pub struct Model {
 }
 
 // Hugging Face LFS SHA-256 and exact sizes pinned to immutable repository revisions.
+impl Model {
+    pub fn partial_name(&self) -> String {
+        format!("{}.{}.part", self.file, self.sha256)
+    }
+}
+
 macro_rules! model {
     ($name:literal,$id:literal,$rev:literal,$bytes:literal,$hash:literal) => {
         Model {
@@ -91,7 +97,7 @@ pub fn install(
     fs::create_dir_all(dir)?;
     let dest = dir.join(model.file);
     ensure!(!dest.try_exists()?, "Модель уже установлена");
-    let part = dir.join(format!("{}.{}.part", model.file, model.sha256));
+    let part = dir.join(model.partial_name());
     let mut offset = fs::metadata(&part).map(|m| m.len()).unwrap_or_default();
     if offset > model.bytes {
         offset = 0;
