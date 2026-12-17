@@ -223,3 +223,78 @@ fn diagnostic(code: &'static str) {
         let _ = file.write_all(line.as_bytes());
     }
 }
+
+#[test]
+#[ignore = "Requires installed GigaAM, GAVRIK_TEST_MEDIA and a silent video without audio"]
+fn queue_stress() -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+    let data = root().join(format!("stress-{}", std::process::id()));
+    let media = PathBuf::from(std::env::var_os("GAVRIK_TEST_MEDIA").unwrap());
+    let video = PathBuf::from(std::env::var_os("GAVRIK_TEST_VIDEO").unwrap());
+    assert!(video.is_file());
+    let backend = Backend::new(data.clone())?;
+    let file = models::MODELS[3].file;
+    std::fs::hard_link(model_dir().join(file), data.join("Models").join(file))?;
+    let bad = data.join("broken.mp4");
+    std::fs::write(&bad, b"invalid media")?;
+    backend.send(Cmd::Settings(Settings {
+        model: 3,
+        auto_export: false,
+        device: "auto".into(),
+        ..Default::default()
+    }));
+    backend.send(Cmd::Add(vec![data.join("missing.wav"), bad, video]));
+    backend.send(Cmd::Add(vec![media; 64]));
+    backend.send(Cmd::Start);
+    let start = Instant::now();
+    let mut count = 0;
+    let mut loads = None;
+    loop {
+        let state = backend.snapshot();
+        assert!(
+            start.elapsed() < Duration::from_secs(180),
+            "{}",
+            state.message
+        );
+        if state.jobs.len() == 67 {
+            for j in &state.jobs[3..] {
+                assert_ne!(j.status, "Ошибка", "{}", j.detail);
+            }
+            let n = state.jobs[3..]
+                .iter()
+                .filter(|j| j.status == "Готово")
+                .count();
+            if count != n {
+                count = n;
+                assert_eq!(
+                    *loads.get_or_insert(engine::load_count()),
+                    engine::load_count()
+                );
+                if count % 8 == 0 {
+                    println!("completed {count} {}", engine::device_status());
+                }
+            }
+            if n == 64 {
+                assert!(
+                    state.jobs[..3]
+                        .iter()
+                        .all(|j| j.status == "Ошибка" && j.versions.is_empty())
+                );
+                let first = &state.jobs[3].versions[0];
+                assert!(!first.text.is_empty());
+                assert!(
+                    state.jobs[3..]
+                        .iter()
+                        .all(|j| j.versions[0].text == first.text)
+                );
+                assert_eq!(engine::resident(), Some(3));
+                engine::simulate_idle(Duration::from_secs(301));
+                std::thread::sleep(Duration::from_secs(2));
+                assert_eq!(engine::resident(), None);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    Ok(())
+}

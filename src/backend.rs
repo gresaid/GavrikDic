@@ -53,7 +53,7 @@ pub struct Job {
     pub status: String,
     pub progress: f32,
     pub detail: String,
-    pub versions: Vec<Transcript>,
+    pub versions: Vec<Arc<Transcript>>,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Transcript {
@@ -303,8 +303,7 @@ impl Backend {
                         crate::diagnostic("COMMAND_FAILED");
                         worker.message = e.to_string();
                     }
-                    worker.schedule(&tx);
-                    if let Err(e) = worker.save() {
+                    if let Err(e) = worker.schedule_and_save(&tx) {
                         crate::diagnostic("SAVE_FAILED");
                         worker.started = false;
                         if let Some(id) = worker.active {
@@ -570,9 +569,9 @@ impl Worker {
         Ok(())
     }
 
-    fn schedule(&mut self, tx: &mpsc::Sender<Event>) {
+    fn schedule_and_save(&mut self, tx: &mpsc::Sender<Event>) -> Result<()> {
         if self.active.is_some() || !self.started {
-            return;
+            return self.save();
         }
         for j in &mut self.queue.jobs {
             if j.status != "Ожидание" {
@@ -602,11 +601,17 @@ impl Worker {
             }
             j.status = "Обработка".into();
             j.detail.clear();
-            self.active = Some(id);
             let path = j.path.clone();
             let language = j.language.clone();
             let offset = cp.offset;
             crate::engine::set_vad(*cp.vad.get_or_insert(self.settings.vad));
+            // Never start inference before the queue and resume position are durable.
+            if let Err(error) = self.save() {
+                self.job(id)?.status = "Пауза".into();
+                self.started = false;
+                return Err(error);
+            }
+            self.active = Some(id);
             self.timing = Some((std::time::Instant::now(), offset));
             let tx = tx.clone();
             std::thread::spawn(move || {
@@ -620,9 +625,10 @@ impl Worker {
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Ошибка движка распознавания")));
                 let _ = tx.send(Event::Done(id, result));
             });
-            return;
+            return Ok(());
         }
         self.started = false;
+        self.save()
     }
     fn block(&mut self, id: i64, next: u64, p: f32, t: Transcript) -> Result<()> {
         let Some(cp) = self.queue.checkpoints.get_mut(&id) else {
@@ -638,6 +644,12 @@ impl Worker {
         let j = self.job(id)?;
         j.progress = if p.is_finite() { p.clamp(0., 1.) } else { 0. };
         j.detail = format!("Обработано {}", clock(next));
+        if p.is_finite() && p > 0. && p < 0.999 {
+            j.detail.push_str(&format!(
+                " / {}",
+                clock((next as f64 / p as f64).round() as u64)
+            ));
+        }
         if let Some((start, base)) = timing {
             let elapsed = start.elapsed().as_secs_f64().max(0.001);
             let speed = next.saturating_sub(base) as f64 / (1000. * elapsed);
@@ -684,7 +696,8 @@ impl Worker {
             .or_default()
             .push(j.language.clone());
         let v = j.versions.len();
-        j.versions.push(t.clone());
+        let t = Arc::new(t);
+        j.versions.push(Arc::clone(&t));
         let settings = &self.settings;
         if settings.auto_export {
             let mut name = j.path.file_stem().context("Нет имени файла")?.to_owned();
@@ -715,6 +728,81 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn crash_and_full_disk() -> Result<()> {
+        const CHILD: &str = "GAVRIK_CRASH_FIXTURE";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let dir = PathBuf::from(path);
+            let mut w = Worker::load(dir.clone())?;
+            let source = dir.join("sample.wav");
+            fs::write(&source, b"fixture")?;
+            fs::write(dir.join("Models").join(MODELS[w.settings.model].file), [])?;
+            w.command(Cmd::Add(vec![source.clone()]))?;
+            w.job(1)?.status = "Обработка".into();
+            w.queue.checkpoints.insert(
+                1,
+                Checkpoint {
+                    fingerprint: fingerprint(&source, w.settings.model)?,
+                    ..Default::default()
+                },
+            );
+            w.block(
+                1,
+                4200,
+                0.5,
+                Transcript {
+                    text: "Начало".into(),
+                    ..Default::default()
+                },
+            )?;
+            w.save()?;
+            w.block(
+                1,
+                5200,
+                0.6,
+                Transcript {
+                    text: "Не сохранено".into(),
+                    ..Default::default()
+                },
+            )?;
+            std::process::exit(42);
+        }
+        let dir = std::env::temp_dir().join(format!("gavrik-crash-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "backend::tests::crash_and_full_disk"])
+            .env(CHILD, &dir)
+            .status()?;
+        assert_eq!(status.code(), Some(42));
+        let mut w = Worker::load(dir.clone())?;
+        assert_eq!(w.job(1)?.status, "Пауза");
+        assert_eq!(w.queue.checkpoints[&1].partial.text, "Начало");
+        assert_eq!(w.queue.checkpoints[&1].offset, 4200);
+        let pages: i64 = w.db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        w.db.execute_batch(&format!("PRAGMA max_page_count={pages}"))?;
+        w.queue.checkpoints.get_mut(&1).unwrap().partial.text = "x".repeat(100_000);
+        w.command(Cmd::Resume(1))?;
+        let (tx, _rx) = mpsc::channel();
+        let err = w.schedule_and_save(&tx).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<rusqlite::Error>()
+                .unwrap()
+                .sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DiskFull)
+        );
+        assert!(w.active.is_none() && !w.started);
+        drop(w);
+        let mut w = Worker::load(dir.clone())?;
+        assert_eq!(w.queue.checkpoints[&1].partial.text, "Начало");
+        fs::write(dir.join("sample.wav"), b"changed source")?;
+        w.command(Cmd::Resume(1))?;
+        w.schedule_and_save(&tx)?;
+        assert_eq!(w.job(1)?.status, "Ошибка");
+        assert!(w.active.is_none());
+        drop(w);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
     #[test]
     fn old_settings_use_five_minute_timeout() -> Result<()> {
         let settings: Settings = toml::from_str("model = 3")?;

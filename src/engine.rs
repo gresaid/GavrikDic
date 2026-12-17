@@ -284,6 +284,7 @@ fn transcribe(
             "-protocol_whitelist",
             "file",
             "-nostdin",
+            "-xerror",
             "-ss",
             &format!("{}.{:03}", offset_ms / 1000, offset_ms % 1000),
             "-i",
@@ -297,6 +298,7 @@ fn transcribe(
         .spawn()
         .context("Не удалось запустить FFmpeg")?;
     let mut pipe = child.stdout.take().unwrap();
+    let mut decoded = false;
     let result = (|| -> Result<bool> {
         let mut pos = offset_ms;
         let mut pcm = Vec::with_capacity(BLOCK);
@@ -314,6 +316,7 @@ fn transcribe(
             if pcm.is_empty() {
                 break;
             }
+            decoded = true;
             let (consumed, ranges) = if let Some(detector) = &mut detector {
                 vad::plan(detector, &pcm)?
             } else {
@@ -329,6 +332,10 @@ fn transcribe(
             for range in ranges {
                 pos = base + range.start as u64 / 16;
                 let next = base + range.end as u64 / 16;
+                #[cfg(test)]
+                if net.backend() != "cpu" && FAIL_GPU.replace(false) {
+                    return Err(transcribe_cpp::Error::OutOfMemory("test".into()).into());
+                }
                 let output = session.run(&pcm[range], &opts)?;
                 let mut segments = vec![];
                 if output.timestamp_kind != TimestampKind::None {
@@ -404,7 +411,7 @@ fn transcribe(
             }
             pcm.drain(..consumed);
         }
-        ensure!(pos > 0, "Нет звуковой дорожки");
+
         Ok(true)
     })();
     drop(pipe);
@@ -414,8 +421,9 @@ fn transcribe(
     let status = child.wait()?;
     ensure!(
         !result? || status.success(),
-        "FFmpeg не смог прочитать аудиодорожку"
+        "Не удалось прочитать звук. Проверьте аудиодорожку и целостность файла"
     );
+    ensure!(decoded || offset_ms > 0, "Нет звуковой дорожки");
     Ok(())
 }
 #[test]
@@ -466,5 +474,45 @@ fn resume_between_utterances() -> Result<()> {
             .collect::<String>()
     };
     assert_eq!(words(reference), words(resumed));
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_GPU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[test]
+#[ignore = "Requires a GPU, GigaAM and mixed GAVRIK_TEST_MEDIA"]
+fn gpu_failure_after_checkpoint() -> Result<()> {
+    let path = std::path::PathBuf::from(std::env::var_os("GAVRIK_TEST_MEDIA").unwrap());
+    set_vad(true);
+    set_device("auto");
+    let mut text = Vec::new();
+    let mut failed = false;
+    let mut last = 0;
+    run(&path, 3, "auto", 0, |next, _, chunk| {
+        assert!(next > last);
+        last = next;
+        if !chunk.text.is_empty() {
+            text.push(chunk.text);
+            if !failed {
+                FAIL_GPU.set(true);
+                failed = true;
+            }
+        }
+        true
+    })?;
+    assert!(device_status().contains("Переход на CPU"));
+    set_device("cpu");
+    let mut reference = Vec::new();
+    run(&path, 3, "auto", 0, |_, _, chunk| {
+        if !chunk.text.is_empty() {
+            reference.push(chunk.text);
+        }
+        true
+    })?;
+    assert!(reference.len() >= 2);
+    assert_eq!(text, reference);
     Ok(())
 }
