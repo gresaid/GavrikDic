@@ -61,11 +61,30 @@ fn main() -> anyhow::Result<()> {
         }
     }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--smoke")) {
-        let path = PathBuf::from(std::env::args_os().nth(2).expect("Укажите файл"));
-        return engine::run(&path, 3, "auto", 0, |_, _, t| {
-            println!("{} | {} segments", t.text, t.segments.len());
-            true
-        });
+        let path = PathBuf::from(
+            std::env::args_os()
+                .nth(2)
+                .ok_or_else(|| anyhow::anyhow!("Укажите файл"))?,
+        );
+        let index = std::env::args_os()
+            .nth(3)
+            .map(|v| v.to_string_lossy().parse::<usize>())
+            .transpose()?
+            .unwrap_or(3);
+        for pass in 1..=2 {
+            let start = std::time::Instant::now();
+            engine::run(&path, index, "auto", 0, |_, _, t| {
+                if pass == 1 {
+                    println!("{} | {} segments", t.text, t.segments.len());
+                }
+                true
+            })?;
+            anyhow::ensure!(engine::resident() == Some(index), "Модель не сохранена");
+            println!("pass {pass}: {:.3}s", start.elapsed().as_secs_f64());
+        }
+        engine::set_idle_minutes(0);
+        anyhow::ensure!(engine::resident().is_none(), "Модель не выгружена");
+        return Ok(());
     }
     let backend = Backend::new(data)?;
     let opts = eframe::NativeOptions {
@@ -106,7 +125,8 @@ fn media_to_documents() -> anyhow::Result<()> {
         timestamps: true,
         ..Default::default()
     }));
-    backend.send(Cmd::Add(vec![media.clone()]));
+    let loads = engine::load_count();
+    backend.send(Cmd::Add(vec![media.clone(), media.clone()]));
     backend.send(Cmd::Start);
     let start = Instant::now();
     loop {
@@ -114,9 +134,27 @@ fn media_to_documents() -> anyhow::Result<()> {
         assert!(start.elapsed() < Duration::from_secs(120), "{}", s.message);
         if let Some(j) = s.jobs.first() {
             assert_ne!(j.status, "Ошибка", "{}", j.detail);
-            if j.status == "Готово" {
+            if let Some(second) = s.jobs.get(1) {
+                assert_ne!(second.status, "Ошибка", "{}", second.detail);
+            }
+            if s.jobs.len() == 2 && s.jobs.iter().all(|item| item.status == "Готово") {
+                assert_eq!(engine::load_count(), loads + 1);
+                assert_eq!(s.jobs[1].versions[0].text, j.versions[0].text);
+                engine::simulate_idle(Duration::from_secs(301));
+                engine::expire_idle();
+                assert_eq!(engine::resident(), None);
                 let t = &j.versions[0];
                 assert!(!t.text.is_empty() && !t.segments.is_empty());
+                assert!(
+                    t.segments
+                        .windows(2)
+                        .all(|w| w[0].start_ms <= w[1].start_ms)
+                );
+                assert!(
+                    t.segments
+                        .iter()
+                        .all(|s| s.end_ms.is_none_or(|end| end >= s.start_ms))
+                );
                 assert!(
                     fs::read_to_string(data.join(format!(
                         "{}.txt",

@@ -99,7 +99,10 @@ impl eframe::App for App {
             .default_width(205.0)
             .show(ctx, |ui| {
                 ui.add_space(14.0);
-                ui.heading("GavrikDic");
+                ui.horizontal(|ui| {
+                    ui.heading("GavrikDic");
+                    ui.weak(env!("CARGO_PKG_VERSION"));
+                });
                 ui.label(RichText::new("Локальная транскрибация").weak());
                 ui.add_space(22.0);
                 for (index, title) in [
@@ -190,16 +193,7 @@ impl eframe::App for App {
                 });
         });
         // Settings are only persisted when changed by a control.
-        if settings.model != state.settings.model
-            || settings.language != state.settings.language
-            || settings.auto_start != state.settings.auto_start
-            || settings.auto_export != state.settings.auto_export
-            || settings.json != state.settings.json
-            || settings.timestamps != state.settings.timestamps
-            || settings.theme != state.settings.theme
-            || settings.output != state.settings.output
-            || settings.add_model != state.settings.add_model
-        {
+        if settings != state.settings {
             self.backend.send(Cmd::Settings(settings));
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(
@@ -466,27 +460,21 @@ impl App {
             ui.checkbox(&mut self.show_timestamps, "Показывать тайм-коды");
         }
         let times = self.show_timestamps && !t.segments.is_empty();
+        let timed;
         let displayed = if times {
-            t.segments
+            timed = t
+                .segments
                 .iter()
-                .map(|seg| {
-                    let sec = seg.start_ms / 1000;
-                    format!(
-                        "[{:02}:{:02}:{:02}] {}",
-                        sec / 3600,
-                        sec / 60 % 60,
-                        sec % 60,
-                        seg.text
-                    )
-                })
+                .map(|seg| format!("[{}] {}", clock(seg.start_ms), seg.text))
                 .collect::<Vec<_>>()
-                .join("\n")
+                .join("\n");
+            timed.as_str()
         } else {
-            t.text.clone()
+            t.text.as_str()
         };
         ui.horizontal_wrapped(|ui| {
             if ui.button("Копировать").clicked() {
-                ui.ctx().copy_text(displayed.clone());
+                ui.ctx().copy_text(displayed.to_owned());
             }
             for (ext, json) in [("txt", false), ("json", true)] {
                 if ui
@@ -518,7 +506,7 @@ impl App {
             .id_salt((j.id, self.version))
             .max_height(320.)
             .show(ui, |ui| {
-                let mut text = displayed.as_str();
+                let mut text = displayed;
                 ui.add(
                     egui::TextEdit::multiline(&mut text)
                         .desired_width(f32::INFINITY)
@@ -635,6 +623,12 @@ impl App {
                         ));
                         ui.horizontal(|ui| {
                             if ui.button("Да, удалить").clicked() {
+                                if !crate::engine::evict(i) {
+                                    self.notice =
+                                        "Модель занята. Дождитесь завершения обработки.".into();
+                                    self.confirm = None;
+                                    return;
+                                }
                                 self.notice = match std::fs::remove_file(&path) {
                                     Ok(()) => "Модель удалена".into(),
                                     Err(e) => format!("Ошибка удаления — {e}"),
@@ -696,6 +690,31 @@ impl App {
             model_combo(ui, &mut s.model);
             language_combo(ui, &mut s.language, s.model);
             ui.checkbox(&mut s.auto_start, "Начинать сразу при добавлении файлов");
+        });
+        ui.add_space(14.);
+        card(ui, |ui| {
+            ui.strong("Память");
+            if let Some(index) = engine::resident() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("В памяти — {}", models::MODELS[index].name));
+                    if ui.button("Выгрузить сейчас").clicked() {
+                        engine::evict(index);
+                    }
+                });
+            }
+            let label = |minutes| match minutes {
+                0 => "После каждого файла".to_owned(),
+                u32::MAX => "При выходе".to_owned(),
+                n => format!("Через {n} мин бездействия"),
+            };
+            egui::ComboBox::from_label("Выгружать модель")
+                .selected_text(label(s.unload_minutes))
+                .show_ui(ui, |ui| {
+                    for minutes in [0, 5, 15, 30, u32::MAX] {
+                        ui.selectable_value(&mut s.unload_minutes, minutes, label(minutes));
+                    }
+                });
+            ui.weak("Пока модель в памяти, следующие файлы обрабатываются без повторной загрузки. При смене модели память освобождается.");
         });
         ui.add_space(14.);
         card(ui, |ui| {

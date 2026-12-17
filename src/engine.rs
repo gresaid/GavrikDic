@@ -1,10 +1,16 @@
 use crate::{Segment, Transcript, model_dir, models::MODELS, root};
 use anyhow::{Context, Result, ensure};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU32, Ordering},
+};
+use std::time::{Duration, Instant};
 use std::{
     io::Read,
     path::Path,
     process::{Command, Stdio},
 };
+
 use transcribe_cpp::{Model, RunOptions, TimestampKind};
 
 fn tool(name: &str) -> Command {
@@ -49,6 +55,35 @@ fn duration(path: &Path) -> Option<f32> {
 }
 const RATE: usize = 16000;
 const BLOCK: usize = RATE * 28;
+// A substantial pause lets auto-detection reconsider the language.
+// Require speech on both sides so leading/trailing silence cannot create a job.
+fn speech_boundary(samples: &[f32]) -> Option<usize> {
+    const FRAME: usize = RATE / 50;
+    let mut voiced = 0;
+    let mut quiet = 0;
+    for (i, frame) in samples.chunks_exact(FRAME).enumerate() {
+        if frame.iter().map(|x| x * x).sum::<f32>() < 0.000025 * FRAME as f32 {
+            quiet += 1;
+        } else {
+            if voiced >= 30 && quiet >= 40 && samples.len() - i * FRAME >= RATE {
+                return Some((i - quiet / 2) * FRAME);
+            }
+            voiced += 1;
+            quiet = 0;
+        }
+    }
+    None
+}
+
+#[test]
+fn split_between_utterances_only() {
+    let mut samples = vec![0.; RATE * 7];
+    samples[RATE..RATE * 2].fill(0.12);
+    assert_eq!(speech_boundary(&samples), None);
+    samples[3 * RATE..5 * RATE].fill(0.12);
+    assert_eq!(speech_boundary(&samples), Some(5 * RATE / 2));
+}
+
 // Prefer a quiet 200 ms window in the last 8 seconds.
 fn boundary(samples: &[f32]) -> usize {
     if samples.len() < BLOCK {
@@ -66,6 +101,64 @@ fn boundary(samples: &[f32]) -> usize {
     }
     end
 }
+struct Cached {
+    index: usize,
+    modified: Option<std::time::SystemTime>,
+    model: Model,
+    finished: Instant,
+}
+#[cfg(test)]
+static LOADS: AtomicU32 = AtomicU32::new(0);
+static IDLE: AtomicU32 = AtomicU32::new(5);
+static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+
+#[cfg(test)]
+pub fn load_count() -> u32 {
+    LOADS.load(Ordering::Relaxed)
+}
+#[cfg(test)]
+pub fn simulate_idle(duration: Duration) {
+    CACHE.lock().unwrap().as_mut().unwrap().finished -= duration;
+}
+
+fn expired(minutes: u32, elapsed: Duration) -> bool {
+    minutes != u32::MAX && elapsed >= Duration::from_secs(minutes as u64 * 60)
+}
+pub fn set_idle_minutes(minutes: u32) {
+    IDLE.store(minutes, Ordering::Relaxed);
+    expire_idle();
+}
+pub fn expire_idle() {
+    if let Ok(mut slot) = CACHE.try_lock() {
+        if slot
+            .as_ref()
+            .is_some_and(|x| expired(IDLE.load(Ordering::Relaxed), x.finished.elapsed()))
+        {
+            *slot = None;
+        }
+    }
+}
+pub fn evict(index: usize) -> bool {
+    let Ok(mut slot) = CACHE.try_lock() else {
+        return false;
+    };
+    if slot.as_ref().is_some_and(|x| x.index == index) {
+        *slot = None;
+    }
+    true
+}
+pub fn resident() -> Option<usize> {
+    CACHE.try_lock().ok()?.as_ref().map(|x| x.index)
+}
+
+#[test]
+fn idle_policy() {
+    assert!(expired(0, Duration::ZERO));
+    assert!(!expired(5, Duration::from_secs(299)));
+    assert!(expired(5, Duration::from_secs(300)));
+    assert!(!expired(u32::MAX, Duration::MAX));
+}
+
 pub fn run(
     path: &Path,
     model: usize,
@@ -76,7 +169,47 @@ pub fn run(
     let spec = MODELS.get(model).context("Неизвестная модель")?;
     let file = model_dir().join(spec.file);
     ensure!(file.is_file(), "Сначала установите модель {}", spec.name);
-    let net = Model::load(file).context("Ошибка загрузки модели")?;
+    let meta = file.metadata()?;
+    ensure!(meta.len() == spec.bytes, "Проверьте размер файла модели");
+    let modified = meta.modified().ok();
+    // Only the inference worker blocks here. UI and queue control use try_lock.
+    let mut slot = CACHE.lock().unwrap_or_else(|e| {
+        CACHE.clear_poison();
+        e.into_inner()
+    });
+    let cached = slot.take().filter(|x| {
+        x.index == model
+            && x.modified == modified
+            && !expired(IDLE.load(Ordering::Relaxed), x.finished.elapsed())
+    });
+    let net = match cached {
+        Some(entry) => entry.model,
+        None => {
+            #[cfg(test)]
+            LOADS.fetch_add(1, Ordering::Relaxed);
+            Model::load(file).context("Ошибка загрузки модели")?
+        }
+    };
+    let result = transcribe(&net, path, model, language, offset_ms, &mut callback);
+    if result.is_ok() && IDLE.load(Ordering::Relaxed) != 0 {
+        *slot = Some(Cached {
+            index: model,
+            modified,
+            model: net,
+            finished: Instant::now(),
+        });
+    }
+    result
+}
+
+fn transcribe(
+    net: &Model,
+    path: &Path,
+    model: usize,
+    language: &str,
+    offset_ms: u64,
+    mut callback: impl FnMut(u64, f32, Transcript) -> bool,
+) -> Result<()> {
     let caps = net.capabilities()?;
     let mut session = net.session()?;
     let opts = RunOptions {
@@ -122,7 +255,11 @@ pub fn run(
             if pcm.is_empty() {
                 break;
             }
-            let n = boundary(&pcm);
+            let n = if language == "auto" {
+                speech_boundary(&pcm).unwrap_or_else(|| boundary(&pcm))
+            } else {
+                boundary(&pcm)
+            };
             let output = session.run(&pcm[..n], &opts)?;
             let mut segments = vec![];
             if output.timestamp_kind != TimestampKind::None {
@@ -163,7 +300,16 @@ pub fn run(
                     });
                 }
             }
-            pos += (n as u64 * 1000) / RATE as u64;
+            let next = pos + (n as u64 * 1000) / RATE as u64;
+            // Decoders may pad the last frame. Keep native marks within the audio.
+            let limit = total
+                .map_or(next, |ms| next.min(ms.round() as u64))
+                .max(pos);
+            for segment in &mut segments {
+                segment.start_ms = segment.start_ms.min(limit);
+                segment.end_ms = segment.end_ms.map(|t| t.min(limit));
+            }
+            pos = next;
             let t = Transcript {
                 model,
                 text: output.text.trim().into(),

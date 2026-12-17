@@ -68,9 +68,10 @@ pub struct Segment {
     pub end_ms: Option<u64>,
     pub text: String,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub unload_minutes: u32,
     pub model: usize,
     pub language: String,
     pub auto_start: bool,
@@ -84,6 +85,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            unload_minutes: 5,
             model: 0,
             language: "auto".into(),
             auto_start: false,
@@ -181,7 +183,7 @@ enum Event {
 }
 pub struct Backend {
     tx: mpsc::Sender<Event>,
-    state: Arc<Mutex<State>>,
+    state: Arc<Mutex<Arc<State>>>,
 }
 impl Drop for Backend {
     fn drop(&mut self) {
@@ -192,12 +194,13 @@ impl Backend {
     pub fn send(&self, cmd: Cmd) {
         let _ = self.tx.send(Event::Command(cmd));
     }
-    pub fn snapshot(&self) -> State {
+    pub fn snapshot(&self) -> Arc<State> {
         self.state.lock().unwrap().clone()
     }
     pub fn new(root: PathBuf) -> Result<Self> {
         let mut worker = Worker::load(root)?;
-        let state = Arc::new(Mutex::new(worker.snapshot()));
+        crate::engine::set_idle_minutes(worker.settings.unload_minutes);
+        let state = Arc::new(Mutex::new(Arc::new(worker.snapshot())));
         let (tx, rx) = mpsc::channel();
         let backend = Self {
             tx: tx.clone(),
@@ -206,7 +209,13 @@ impl Backend {
         std::thread::Builder::new()
             .name("queue".into())
             .spawn(move || {
-                while let Ok(event) = rx.recv() {
+                loop {
+                    crate::engine::expire_idle();
+                    let event = match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                        Ok(event) => event,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
                     if matches!(event, Event::Stop) {
                         break;
                     }
@@ -247,7 +256,8 @@ impl Backend {
                                     .any(|j| j.id == id && j.status == "Обработка"),
                         );
                     }
-                    *state.lock().unwrap() = worker.snapshot();
+                    let updated = Arc::new(worker.snapshot());
+                    *state.lock().unwrap() = updated;
                 }
             })?;
         Ok(backend)
@@ -349,6 +359,9 @@ impl Worker {
                 let tmp = path.with_extension("tmp");
                 fs::write(&tmp, toml::to_string_pretty(&settings)?)?;
                 fs::rename(tmp, path)?;
+                if settings.unload_minutes != self.settings.unload_minutes {
+                    crate::engine::set_idle_minutes(settings.unload_minutes);
+                }
                 self.settings = settings;
             }
             Cmd::Add(paths) => {
@@ -625,6 +638,25 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_settings_use_five_minute_timeout() -> Result<()> {
+        let settings: Settings = toml::from_str("model = 3")?;
+        assert_eq!(settings.unload_minutes, 5);
+        assert_eq!(settings.model, 3);
+        Ok(())
+    }
+    #[test]
+    fn idle_timeout_survives_toml_roundtrip() -> Result<()> {
+        for unload_minutes in [0, 5, 15, 30, u32::MAX] {
+            let settings = Settings {
+                unload_minutes,
+                ..Settings::default()
+            };
+            let restored: Settings = toml::from_str(&toml::to_string_pretty(&settings)?)?;
+            assert_eq!(restored.unload_minutes, unload_minutes);
+        }
+        Ok(())
+    }
     #[test]
     fn export_preserves_existing_file_and_omits_missing_timing() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("gavrik-export-{}", std::process::id()));
