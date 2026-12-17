@@ -6,6 +6,9 @@ use std::sync::{
 };
 
 pub struct App {
+    updates: updates::Updates,
+    #[cfg(all(windows, feature = "dynamic-backends"))]
+    cuda_transfer: Option<Arc<accelerator::Transfer>>,
     logo: egui::TextureHandle,
     devices: Option<Vec<(String, String)>>,
     #[cfg(all(windows, feature = "dynamic-backends"))]
@@ -34,6 +37,9 @@ impl App {
             &icon.rgba,
         );
         Self {
+            updates: Default::default(),
+            #[cfg(all(windows, feature = "dynamic-backends"))]
+            cuda_transfer: None,
             logo: ctx.load_texture("GavrikDic", image, egui::TextureOptions::LINEAR),
             devices: None,
             #[cfg(all(windows, feature = "dynamic-backends"))]
@@ -102,6 +108,7 @@ impl App {
         }
         let state = self.backend.snapshot();
         let mut settings = state.settings.clone();
+        self.updates.poll(ctx, settings.check_updates);
         match settings.theme.as_str() {
             "Светлая" => ctx.set_theme(egui::ThemePreference::Light),
             "Тёмная" => ctx.set_theme(egui::ThemePreference::Dark),
@@ -234,6 +241,7 @@ impl App {
         }
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(9., 8.);
+            self.updates.banner(ui);
             if !state.message.is_empty() {
                 ui.label(&state.message);
             }
@@ -813,14 +821,27 @@ impl App {
                 Ok(Err(message)) => format!("Не удалось установить CUDA. {message}"),
                 Err(TryRecvError::Disconnected) => "Установка CUDA прервана.".into(),
                 Err(TryRecvError::Empty) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Устанавливаем CUDA…");
-                    });
+                    if let Some(t) = &self.cuda_transfer {
+                        let n = t.received.load(Ordering::Relaxed);
+                        if n < accelerator::ARCHIVE_SIZE {
+                            ui.add(
+                                egui::ProgressBar::new(n as f32 / accelerator::ARCHIVE_SIZE as f32)
+                                    .text(format!("{:.1} / 482,5 МБ", n as f64 / 1e6)),
+                            );
+                            if ui.button("Отменить загрузку").clicked() {
+                                t.cancel.store(true, Ordering::Relaxed);
+                            }
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(200));
+                            return;
+                        }
+                    }
+                    ui.label("Устанавливаем CUDA…");
                     return;
                 }
             };
             self.cuda_install = None;
+            self.cuda_transfer = None;
         }
         if !self.cuda_notice.is_empty() {
             ui.label(&self.cuda_notice);
@@ -846,6 +867,7 @@ impl App {
         ui.weak(
             "Дополнительный пакет для NVIDIA RTX 40. После установки перезапустите приложение.",
         );
+        let online = ui.button("Скачать CUDA с GitHub · 482,5 МБ").clicked();
         let path = if bundled && ui.button("Установить CUDA из соседней папки").clicked()
         {
             Some(local)
@@ -856,13 +878,19 @@ impl App {
         } else {
             None
         };
-        if let Some(path) = path {
+        if online || path.is_some() {
+            let transfer = Arc::new(accelerator::Transfer::default());
+            self.cuda_transfer = online.then(|| transfer.clone());
             let (tx, rx) = channel();
             self.cuda_notice.clear();
             self.cuda_install = Some(rx);
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
-                let result = crate::accelerator::install(&path).map_err(|e| format!("{e:#}"));
+                let result = match path {
+                    Some(p) => accelerator::install(&p),
+                    None => accelerator::download(&transfer),
+                }
+                .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(result);
                 ctx.request_repaint();
             });
@@ -870,6 +898,8 @@ impl App {
     }
     fn settings_page(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
         title(ui, "Настройки", "");
+        card(ui, |ui| self.updates.settings(ui, &mut s.check_updates));
+        ui.add_space(10.);
         ui.collapsing("Горячие клавиши", |ui| {
             ui.label(format!("{MOD_KEY}+O     Выбрать файлы"));
             ui.label(format!("{MOD_KEY}+1 … 5     Перейти в раздел"));

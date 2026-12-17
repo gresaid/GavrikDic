@@ -7,6 +7,7 @@ mod engine;
 mod models;
 mod sound;
 mod ui;
+mod updates;
 use backend::*;
 use eframe::egui;
 use std::path::PathBuf;

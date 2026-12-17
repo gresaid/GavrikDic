@@ -72,6 +72,7 @@ pub struct Segment {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub check_updates: bool,
     pub completion_sound: bool,
     pub vad: bool,
     pub timestamp_format: TimestampFormat,
@@ -90,6 +91,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            check_updates: true,
             completion_sound: true,
             vad: true,
             timestamp_format: TimestampFormat::Start,

@@ -188,3 +188,94 @@ fn exclude_older_cards_from_single_arch_package() {
     assert_eq!(matching_ids(rows, "89"), vec!["abc"]);
     assert_eq!(matching_ids(rows, "75;89"), vec!["abc", "def"]);
 }
+
+pub const ARCHIVE_SIZE: u64 = 482_508_159;
+const ARCHIVE_HASH: &str = "6bdb571bb2a5084ac021d5f4364af0eb0ef81b88fc3e7eb95eb749cd5f2626de";
+const URL: &str =
+    "https://github.com/gresaid/GavrikDic/releases/download/cuda-sm89-v1/GavrikDic-CUDA-sm89.zip";
+
+#[derive(Default)]
+pub struct Transfer {
+    pub received: std::sync::atomic::AtomicU64,
+    pub cancel: std::sync::atomic::AtomicBool,
+}
+
+pub fn download(progress: &Transfer) -> Result<()> {
+    use std::{
+        io::Write, os::windows::process::CommandExt, sync::atomic::Ordering, time::Duration,
+    };
+    ensure!(
+        !compatible_devices().is_empty(),
+        "Для пакета нужна совместимая видеокарта NVIDIA SM 8.9 и драйвер."
+    );
+    let size = package_bytes().context("Нет описания CUDA")?;
+    ensure!(
+        fs2::available_space(&root())? >= ARCHIVE_SIZE + 2 * size + 32_000_000,
+        "Для установки требуется 1,76 ГБ свободного места"
+    );
+    let dir = root()
+        .join("Data/Temp")
+        .join(format!("cuda-{}", std::process::id()));
+    fs::create_dir_all(dir.parent().unwrap())?;
+    fs::create_dir(&dir)?;
+    let result = (|| -> Result<()> {
+        let zip = dir.join("cuda.zip");
+        let mut response = reqwest::blocking::Client::builder()
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(3600))
+            .build()?
+            .get(URL)
+            .send()?
+            .error_for_status()?;
+        let mut file = fs::File::create_new(&zip)?;
+        let mut buf = vec![0; 256 * 1024];
+        let mut total = 0;
+        let mut digest = Sha256::new();
+        loop {
+            ensure!(
+                !progress.cancel.load(Ordering::Relaxed),
+                "Загрузка отменена"
+            );
+            let n = response.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            ensure!(total <= ARCHIVE_SIZE, "Неверный размер архива");
+            file.write_all(&buf[..n])?;
+            digest.update(&buf[..n]);
+            progress.received.store(total, Ordering::Relaxed);
+        }
+        drop(file);
+        ensure!(
+            total == ARCHIVE_SIZE && format!("{:x}", digest.finalize()) == ARCHIVE_HASH,
+            "Контрольная сумма архива CUDA не совпадает"
+        );
+        let windows = std::env::var_os("SystemRoot").context("Не найден каталог Windows")?;
+        let status = std::process::Command::new(PathBuf::from(windows).join("System32/tar.exe"))
+            .arg("-xf")
+            .arg(&zip)
+            .arg("-C")
+            .arg(&dir)
+            .creation_flags(0x08000000)
+            .status()?;
+        ensure!(status.success(), "Не удалось распаковать CUDA");
+        ensure!(
+            !progress.cancel.load(Ordering::Relaxed),
+            "Загрузка отменена"
+        );
+        install(&dir.join("GavrikDic-CUDA"))
+    })();
+    if fs::remove_dir_all(dir).is_err() {
+        crate::diagnostic("CUDA_TEMP_CLEANUP_FAILED");
+    }
+    result
+}
+
+#[test]
+#[ignore = "Downloads and installs the release in an isolated test folder"]
+fn github_cuda() {
+    download(&Transfer::default()).unwrap();
+    verify_runtime(&destination()).unwrap();
+}
