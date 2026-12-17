@@ -1,6 +1,6 @@
 [package]
 name = "gavrikdic"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
@@ -16,3 +16,6 @@ rusqlite = {version="0.32",features=["bundled"]}
 transcribe-cpp = "=0.6.0"
 fontdb = "0.23"
 fs2 = "0.4"
+
+[features]
+dynamic-backends = ["transcribe-cpp/dynamic-backends"]

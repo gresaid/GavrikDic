@@ -6,6 +6,11 @@ use std::sync::{
 };
 
 pub struct App {
+    devices: Option<Vec<(String, String)>>,
+    #[cfg(all(windows, feature = "dynamic-backends"))]
+    cuda_install: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    #[cfg(all(windows, feature = "dynamic-backends"))]
+    cuda_notice: String,
     backend: Backend,
     pending: Vec<PathBuf>,
     confirm: Option<usize>,
@@ -22,6 +27,11 @@ pub struct App {
 impl App {
     pub fn new(_: &eframe::CreationContext<'_>, backend: Backend) -> Self {
         Self {
+            devices: None,
+            #[cfg(all(windows, feature = "dynamic-backends"))]
+            cuda_install: None,
+            #[cfg(all(windows, feature = "dynamic-backends"))]
+            cuda_notice: String::new(),
             backend,
             pending: vec![],
             confirm: None,
@@ -341,6 +351,7 @@ impl App {
     }
     fn queue(&self, ui: &mut egui::Ui, state: &State) {
         title(ui, "Очередь", "Файлы обрабатываются по одному.");
+        ui.weak(crate::engine::device_status());
         let jobs: Vec<_> = state
             .jobs
             .iter()
@@ -672,7 +683,73 @@ impl App {
             ui.add_space(10.);
         }
     }
-    fn settings_page(&self, ui: &mut egui::Ui, s: &mut Settings) {
+    #[cfg(all(windows, feature = "dynamic-backends"))]
+    fn cuda_settings(&mut self, ui: &mut egui::Ui) {
+        use std::sync::mpsc::{TryRecvError, channel};
+        if let Some(rx) = &self.cuda_install {
+            self.cuda_notice = match rx.try_recv() {
+                Ok(Ok(())) => {
+                    "CUDA установлена. Перезапустите GavrikDic для подключения ускорения.".into()
+                }
+                Ok(Err(message)) => format!("Не удалось установить CUDA. {message}"),
+                Err(TryRecvError::Disconnected) => "Установка CUDA прервана.".into(),
+                Err(TryRecvError::Empty) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Устанавливаем CUDA…");
+                    });
+                    return;
+                }
+            };
+            self.cuda_install = None;
+        }
+        if !self.cuda_notice.is_empty() {
+            ui.label(&self.cuda_notice);
+        }
+        if crate::devices::choices()
+            .iter()
+            .any(|(key, _)| key.starts_with("cuda:"))
+        {
+            ui.weak("CUDA подключена. Для работы без ускорения выберите CPU.");
+            return;
+        }
+        if root().join("Data/Runtime/CUDA").exists() {
+            ui.weak("Пакет CUDA установлен. Если после перезапуска видеокарта не появилась, проверьте драйвер и совместимость пакета.");
+            return;
+        }
+        let Some(package_bytes) = crate::accelerator::package_bytes() else {
+            ui.weak("Для этой сборки пакет CUDA недоступен.");
+            return;
+        };
+        ui.label(format!("Пакет CUDA · {:.1} МБ", package_bytes as f64 / 1e6));
+        let local = root().with_file_name("GavrikDic-CUDA");
+        let bundled = local.join("ggml-cuda.dll").is_file();
+        ui.weak(
+            "Дополнительный пакет для NVIDIA RTX 40. После установки перезапустите приложение.",
+        );
+        let path = if bundled && ui.button("Установить CUDA из соседней папки").clicked()
+        {
+            Some(local)
+        } else if ui.button("Выбрать папку пакета CUDA").clicked() {
+            rfd::FileDialog::new()
+                .set_title("Папка с пакетом CUDA")
+                .pick_folder()
+        } else {
+            None
+        };
+        if let Some(path) = path {
+            let (tx, rx) = channel();
+            self.cuda_notice.clear();
+            self.cuda_install = Some(rx);
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let result = crate::accelerator::install(&path).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            });
+        }
+    }
+    fn settings_page(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
         title(
             ui,
             "Настройки",
@@ -690,6 +767,26 @@ impl App {
             model_combo(ui, &mut s.model);
             language_combo(ui, &mut s.language, s.model);
             ui.checkbox(&mut s.auto_start, "Начинать сразу при добавлении файлов");
+        });
+        ui.add_space(14.);
+        card(ui, |ui| {
+            ui.strong("Ускорение");
+            let devices = self.devices.get_or_insert_with(crate::devices::choices);
+            let current = devices
+                .iter()
+                .find(|(key, _)| key == &s.device)
+                .map(|(_, label)| label.clone())
+                .unwrap_or_else(|| format!("Устройство недоступно ({})", s.device));
+            egui::ComboBox::from_label("Устройство обработки")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    for (key, label) in devices.iter() {
+                        ui.selectable_value(&mut s.device, key.clone(), label.as_str());
+                    }
+                });
+            ui.label(crate::engine::device_status());
+            #[cfg(all(windows, feature = "dynamic-backends"))]
+            self.cuda_settings(ui);
         });
         ui.add_space(14.);
         card(ui, |ui| {

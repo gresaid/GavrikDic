@@ -1,5 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#[cfg(all(windows, feature = "dynamic-backends"))]
+mod accelerator;
 mod backend;
+mod devices;
 mod engine;
 mod models;
 mod ui;
@@ -60,6 +63,25 @@ fn main() -> anyhow::Result<()> {
             return Err(e.into());
         }
     }
+    #[cfg(all(windows, feature = "dynamic-backends"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--install-cuda")) {
+        let dir = std::env::args_os()
+            .nth(2)
+            .ok_or_else(|| anyhow::anyhow!("Укажите каталог пакета CUDA"))?;
+        return accelerator::install(std::path::Path::new(&dir));
+    }
+    devices::init().inspect_err(|e| {
+        rfd::MessageDialog::new()
+            .set_title("GavrikDic")
+            .set_description(e.to_string())
+            .show();
+    })?;
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--devices")) {
+        for (key, name) in devices::choices() {
+            println!("{key} {name}");
+        }
+        return Ok(());
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--smoke")) {
         let path = PathBuf::from(
             std::env::args_os()
@@ -71,6 +93,7 @@ fn main() -> anyhow::Result<()> {
             .map(|v| v.to_string_lossy().parse::<usize>())
             .transpose()?
             .unwrap_or(3);
+        engine::set_device(&std::env::args().nth(4).unwrap_or_else(|| "auto".into()));
         for pass in 1..=2 {
             let start = std::time::Instant::now();
             engine::run(&path, index, "auto", 0, |_, _, t| {
@@ -80,6 +103,7 @@ fn main() -> anyhow::Result<()> {
                 true
             })?;
             anyhow::ensure!(engine::resident() == Some(index), "Модель не сохранена");
+            println!("{}", engine::device_status());
             println!("pass {pass}: {:.3}s", start.elapsed().as_secs_f64());
         }
         engine::set_idle_minutes(0);

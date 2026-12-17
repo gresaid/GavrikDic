@@ -71,6 +71,7 @@ pub struct Segment {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub device: String,
     pub unload_minutes: u32,
     pub model: usize,
     pub language: String,
@@ -85,6 +86,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            device: "auto".into(),
             unload_minutes: 5,
             model: 0,
             language: "auto".into(),
@@ -200,6 +202,7 @@ impl Backend {
     pub fn new(root: PathBuf) -> Result<Self> {
         let mut worker = Worker::load(root)?;
         crate::engine::set_idle_minutes(worker.settings.unload_minutes);
+        crate::engine::set_device(&worker.settings.device);
         let state = Arc::new(Mutex::new(Arc::new(worker.snapshot())));
         let (tx, rx) = mpsc::channel();
         let backend = Self {
@@ -359,6 +362,9 @@ impl Worker {
                 let tmp = path.with_extension("tmp");
                 fs::write(&tmp, toml::to_string_pretty(&settings)?)?;
                 fs::rename(tmp, path)?;
+                if settings.device != self.settings.device {
+                    crate::engine::set_device(&settings.device);
+                }
                 if settings.unload_minutes != self.settings.unload_minutes {
                     crate::engine::set_idle_minutes(settings.unload_minutes);
                 }
@@ -642,7 +648,20 @@ mod tests {
     fn old_settings_use_five_minute_timeout() -> Result<()> {
         let settings: Settings = toml::from_str("model = 3")?;
         assert_eq!(settings.unload_minutes, 5);
+        assert_eq!(settings.device, "auto");
         assert_eq!(settings.model, 3);
+        Ok(())
+    }
+    #[test]
+    fn device_survives_toml_roundtrip() -> Result<()> {
+        for key in ["auto", "cpu", "cuda:1"] {
+            let settings = Settings {
+                device: key.into(),
+                ..Settings::default()
+            };
+            let restored: Settings = toml::from_str(&toml::to_string_pretty(&settings)?)?;
+            assert_eq!(restored.device, key);
+        }
         Ok(())
     }
     #[test]

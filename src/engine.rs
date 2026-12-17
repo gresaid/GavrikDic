@@ -101,7 +101,30 @@ fn boundary(samples: &[f32]) -> usize {
     }
     end
 }
+static DEVICE: Mutex<String> = Mutex::new(String::new());
+static STATUS: Mutex<String> = Mutex::new(String::new());
+
+pub fn set_device(key: &str) {
+    *DEVICE.lock().unwrap() = key.to_owned();
+    if let Ok(mut slot) = CACHE.try_lock() {
+        if slot.as_ref().is_some_and(|entry| entry.requested != key) {
+            *slot = None;
+        }
+        STATUS.lock().unwrap().clear();
+    }
+}
+pub fn device_status() -> String {
+    let label = STATUS.lock().unwrap();
+    if label.is_empty() {
+        "Устройство будет определено при запуске задачи".into()
+    } else {
+        format!("Последний запуск — {label}")
+    }
+}
+
 struct Cached {
+    requested: String,
+    actual: String,
     index: usize,
     modified: Option<std::time::SystemTime>,
     model: Model,
@@ -177,23 +200,54 @@ pub fn run(
         CACHE.clear_poison();
         e.into_inner()
     });
+    let requested = DEVICE.lock().unwrap().clone();
     let cached = slot.take().filter(|x| {
-        x.index == model
+        x.requested == requested
+            && x.index == model
             && x.modified == modified
             && !expired(IDLE.load(Ordering::Relaxed), x.finished.elapsed())
     });
-    let net = match cached {
-        Some(entry) => entry.model,
+    let (mut net, mut actual) = match cached {
+        Some(entry) => (entry.model, entry.actual),
         None => {
             #[cfg(test)]
             LOADS.fetch_add(1, Ordering::Relaxed);
-            Model::load(file).context("Ошибка загрузки модели")?
+            crate::devices::load(
+                &file,
+                if requested.is_empty() {
+                    "auto"
+                } else {
+                    &requested
+                },
+            )?
         }
     };
-    let result = transcribe(&net, path, model, language, offset_ms, &mut callback);
-    if result.is_ok() && IDLE.load(Ordering::Relaxed) != 0 {
+    *STATUS.lock().unwrap() = actual.clone();
+    let mut resume = offset_ms;
+    let mut result = transcribe(&net, path, model, language, offset_ms, |next, p, t| {
+        resume = next;
+        callback(next, p, t)
+    });
+    // A recoverable inference error must not duplicate already committed blocks.
+    if requested == "auto"
+        && net.backend() != "cpu"
+        && result
+            .as_ref()
+            .is_err_and(|e| e.is::<transcribe_cpp::Error>())
+    {
+        drop(net);
+        crate::diagnostic("GPU_INFERENCE_FAILED");
+        let (cpu, label) = crate::devices::load(&file, "cpu")?;
+        net = cpu;
+        actual = format!("{label} · Переход на CPU после ошибки GPU");
+        *STATUS.lock().unwrap() = actual.clone();
+        result = transcribe(&net, path, model, language, resume, &mut callback);
+    }
+    if result.is_ok() && IDLE.load(Ordering::Relaxed) != 0 && *DEVICE.lock().unwrap() == requested {
         *slot = Some(Cached {
             index: model,
+            requested,
+            actual,
             modified,
             model: net,
             finished: Instant::now(),
