@@ -126,7 +126,7 @@ fn main() -> anyhow::Result<()> {
         opts,
         Box::new(move |cc| {
             fonts(&cc.egui_ctx);
-            Ok(Box::new(ui::App::new(backend)))
+            Ok(Box::new(ui::App::new(backend, &cc.egui_ctx)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))

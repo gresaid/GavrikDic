@@ -6,6 +6,7 @@ use std::sync::{
 };
 
 pub struct App {
+    logo: egui::TextureHandle,
     devices: Option<Vec<(String, String)>>,
     #[cfg(all(windows, feature = "dynamic-backends"))]
     cuda_install: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
@@ -25,8 +26,15 @@ pub struct App {
     install_result: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
 }
 impl App {
-    pub fn new(backend: Backend) -> Self {
+    pub fn new(backend: Backend, ctx: &egui::Context) -> Self {
+        let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/GavrikDic-64.png"))
+            .expect("embedded logo");
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [icon.width as usize, icon.height as usize],
+            &icon.rgba,
+        );
         Self {
+            logo: ctx.load_texture("GavrikDic", image, egui::TextureOptions::LINEAR),
             devices: None,
             #[cfg(all(windows, feature = "dynamic-backends"))]
             cuda_install: None,
@@ -153,10 +161,11 @@ impl App {
             .show(ctx, |ui| {
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
+                    ui.image((self.logo.id(), egui::Vec2::splat(28.)));
                     ui.heading("GavrikDic");
                     ui.weak(env!("CARGO_PKG_VERSION"));
                 });
-                ui.label(RichText::new("Локальная транскрибация").weak());
+
                 ui.add_space(22.0);
                 for (index, title) in [
                     "Новая транскрибация",
@@ -288,12 +297,20 @@ fn timestamp_combo(
             }
         });
 }
+// Catalog indices are persisted in the queue and settings.
+const RECOMMENDED: [usize; 2] = [0, 3];
+fn model_order() -> impl Iterator<Item = usize> {
+    RECOMMENDED
+        .into_iter()
+        .chain((0..models::MODELS.len()).filter(|i| !RECOMMENDED.contains(i)))
+}
 fn model_combo(ui: &mut egui::Ui, model: &mut usize) {
     *model = (*model).min(models::MODELS.len() - 1);
     egui::ComboBox::from_label("Модель")
         .selected_text(models::MODELS[*model].name)
         .show_ui(ui, |ui| {
-            for (i, m) in models::MODELS.iter().enumerate() {
+            for i in model_order() {
+                let m = &models::MODELS[i];
                 ui.selectable_value(model, i, m.name);
             }
         });
@@ -364,11 +381,7 @@ impl App {
         self.selected = None;
     }
     fn new_page(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
-        title(
-            ui,
-            "Новая транскрибация",
-            "Аудио и видео обрабатываются на этом компьютере.",
-        );
+        title(ui, "Новая транскрибация", "");
         egui::Frame::group(ui.style())
             .inner_margin(24.0)
             .corner_radius(12.0)
@@ -636,11 +649,28 @@ impl App {
         if !self.notice.is_empty() {
             ui.label(&self.notice);
         }
-        for (i, m) in models::MODELS.iter().enumerate() {
+        for i in model_order() {
+            let m = &models::MODELS[i];
             let path = model_dir().join(m.file);
             let installed = path.is_file();
             card(ui, |ui| {
-                ui.strong(m.name);
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(m.name);
+                    if RECOMMENDED.contains(&i) {
+                        let accent = if ui.visuals().dark_mode {
+                            Color32::from_rgb(102, 222, 192)
+                        } else {
+                            Color32::from_rgb(0, 103, 83)
+                        };
+                        egui::Frame::new()
+                            .fill(accent.gamma_multiply(0.12))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(7, 2))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Рекомендуем").small().color(accent));
+                            });
+                    }
+                });
                 ui.weak(format!(
                     "{} МБ · Q8_0 · {}",
                     m.bytes / 1_000_000,
@@ -839,11 +869,7 @@ impl App {
         }
     }
     fn settings_page(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
-        title(
-            ui,
-            "Настройки",
-            "Параметры сохраняются в папке Data рядом с приложением.",
-        );
+        title(ui, "Настройки", "");
         ui.collapsing("Горячие клавиши", |ui| {
             ui.label(format!("{MOD_KEY}+O     Выбрать файлы"));
             ui.label(format!("{MOD_KEY}+1 … 5     Перейти в раздел"));
@@ -976,7 +1002,9 @@ fn file_actions(ui: &mut egui::Ui, j: &Job) {
 }
 fn title(ui: &mut egui::Ui, name: &str, subtitle: &str) {
     ui.label(RichText::new(name).size(25.).strong());
-    ui.weak(subtitle);
+    if !subtitle.is_empty() {
+        ui.weak(subtitle);
+    }
     ui.add_space(18.);
 }
 fn card(ui: &mut egui::Ui, draw: impl FnOnce(&mut egui::Ui)) {
@@ -1111,9 +1139,9 @@ fn navigation(ui: &mut egui::Ui, index: usize, title: &str, selected: bool) -> e
 fn scaled_navigation() -> anyhow::Result<()> {
     use egui::{Key, Modifiers};
     let data = root().join(format!("ui-check-{}", std::process::id()));
-    let mut app = App::new(Backend::new(data)?);
-    app.devices = Some(vec![("auto".into(), "Автоматически".into())]);
     let ctx = egui::Context::default();
+    let mut app = App::new(Backend::new(data)?, &ctx);
+    app.devices = Some(vec![("auto".into(), "Автоматически".into())]);
     fonts(&ctx);
     let modifiers = Modifiers {
         command: true,
