@@ -5,6 +5,7 @@ mod backend;
 mod devices;
 mod engine;
 mod models;
+mod sound;
 mod ui;
 use backend::*;
 use eframe::egui;
@@ -122,7 +123,7 @@ fn main() -> anyhow::Result<()> {
         opts,
         Box::new(move |cc| {
             fonts(&cc.egui_ctx);
-            Ok(Box::new(ui::App::new(cc, backend)))
+            Ok(Box::new(ui::App::new(backend)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
@@ -162,6 +163,7 @@ fn media_to_documents() -> anyhow::Result<()> {
                 assert_ne!(second.status, "Ошибка", "{}", second.detail);
             }
             if s.jobs.len() == 2 && s.jobs.iter().all(|item| item.status == "Готово") {
+                assert_eq!(s.completed, Some((1, s.jobs[1].id)));
                 assert_eq!(engine::load_count(), loads + 1);
                 assert_eq!(s.jobs[1].versions[0].text, j.versions[0].text);
                 engine::simulate_idle(Duration::from_secs(301));

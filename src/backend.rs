@@ -40,6 +40,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 #[derive(Clone, Default)]
 pub struct State {
+    pub completed: Option<(u64, i64)>,
     pub jobs: Vec<Job>,
     pub settings: Settings,
     pub message: String,
@@ -71,6 +72,7 @@ pub struct Segment {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub completion_sound: bool,
     pub vad: bool,
     pub timestamp_format: TimestampFormat,
     pub device: String,
@@ -88,6 +90,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            completion_sound: true,
             vad: true,
             timestamp_format: TimestampFormat::Start,
             device: "auto".into(),
@@ -238,6 +241,7 @@ struct Worker {
     db: Connection,
     queue: Queue,
     settings: Settings,
+    completed: Option<(u64, i64)>,
     started: bool,
     active: Option<i64>,
     timing: Option<(std::time::Instant, u64)>,
@@ -289,6 +293,18 @@ impl Backend {
                     if matches!(event, Event::Stop) {
                         break;
                     }
+                    let finished = match &event {
+                        Event::Done(id, Ok(()))
+                            if worker
+                                .queue
+                                .jobs
+                                .iter()
+                                .any(|j| j.id == *id && j.status == "Обработка") =>
+                        {
+                            Some(*id)
+                        }
+                        _ => None,
+                    };
                     let mut ack = None;
                     let result = match event {
                         Event::Command(cmd) => worker.command(cmd),
@@ -314,6 +330,10 @@ impl Backend {
                             }
                         }
                         worker.message = format!("Не удалось сохранить очередь. {e}");
+                    } else if let Some(id) = finished {
+                        if worker.finish_batch(id) && !cfg!(test) {
+                            crate::sound::play();
+                        }
                     }
                     if let Some((id, reply)) = ack {
                         let _ = reply.send(
@@ -392,15 +412,30 @@ impl Worker {
             db,
             settings,
             queue,
+            completed: None,
             started: false,
             active: None,
             timing: None,
             message: String::new(),
         })
     }
+    fn finish_batch(&mut self, id: i64) -> bool {
+        if self.active.is_some()
+            || !self
+                .queue
+                .jobs
+                .iter()
+                .any(|j| j.id == id && j.status == "Готово")
+        {
+            return false;
+        }
+        self.completed = Some((self.completed.map_or(1, |(n, _)| n + 1), id));
+        self.settings.completion_sound
+    }
     fn snapshot(&self) -> State {
         State {
             settings: self.settings.clone(),
+            completed: self.completed,
             jobs: self.queue.jobs.clone(),
             message: self.message.clone(),
         }
@@ -804,10 +839,42 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn only_last_success_notifies() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("gavrik-sound-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let mut w = Worker::load(dir.clone())?;
+        w.command(Cmd::Add(vec![dir.join("a.wav"), dir.join("b.wav")]))?;
+        w.job(1)?.status = "Готово".into();
+        w.active = Some(2);
+        assert!(!w.finish_batch(1));
+        assert!(w.completed.is_none());
+        w.active = None;
+        for status in ["Пауза", "Ошибка", "Отменено", "Ожидание"] {
+            w.job(2)?.status = status.into();
+            assert!(!w.finish_batch(2));
+            assert!(w.completed.is_none());
+        }
+        w.job(2)?.status = "Готово".into();
+        assert!(w.finish_batch(2));
+        assert_eq!(w.completed, Some((1, 2)));
+        w.settings.completion_sound = false;
+        assert!(!w.finish_batch(2));
+        assert_eq!(w.completed, Some((2, 2)));
+        w.save()?;
+        drop(w);
+        let w = Worker::load(dir.clone())?;
+        assert!(w.completed.is_none());
+        drop(w);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn old_settings_use_five_minute_timeout() -> Result<()> {
         let settings: Settings = toml::from_str("model = 3")?;
         assert_eq!(settings.unload_minutes, 5);
         assert!(settings.vad);
+        assert!(settings.completion_sound);
         assert!(settings.timestamp_format == TimestampFormat::Start);
         assert_eq!(settings.device, "auto");
         assert_eq!(settings.model, 3);

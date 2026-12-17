@@ -14,7 +14,7 @@ pub struct App {
     backend: Backend,
     pending: Vec<PathBuf>,
     confirm: Option<usize>,
-    previous: Option<std::collections::HashMap<i64, usize>>,
+    previous: Option<(u64, i64)>,
     page: usize,
     selected: Option<i64>,
     version: usize,
@@ -25,7 +25,7 @@ pub struct App {
     install_result: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
 }
 impl App {
-    pub fn new(_: &eframe::CreationContext<'_>, backend: Backend) -> Self {
+    pub fn new(backend: Backend) -> Self {
         Self {
             devices: None,
             #[cfg(all(windows, feature = "dynamic-backends"))]
@@ -72,6 +72,11 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+}
+impl App {
+    fn draw(&mut self, ctx: &egui::Context) {
         if let Some(result) = self
             .install_result
             .as_ref()
@@ -93,6 +98,44 @@ impl eframe::App for App {
             "Светлая" => ctx.set_theme(egui::ThemePreference::Light),
             "Тёмная" => ctx.set_theme(egui::ThemePreference::Dark),
             _ => ctx.set_theme(egui::ThemePreference::System),
+        }
+        if !ctx.wants_keyboard_input() {
+            use egui::Key;
+            let key = |k| ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, k));
+            for (page, k) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]
+                .into_iter()
+                .enumerate()
+            {
+                if key(k) {
+                    self.page = page;
+                    self.selected = None;
+                }
+            }
+            if key(Key::O) {
+                if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                    self.accept(paths, &settings);
+                }
+            } else if key(Key::Enter) {
+                match self.page {
+                    0 if !self.pending.is_empty()
+                        && model_dir()
+                            .join(models::MODELS[settings.model].file)
+                            .is_file() =>
+                    {
+                        self.start(&settings)
+                    }
+                    1 if state.jobs.iter().any(|j| j.status == "Обработка") => {
+                        self.backend.send(Cmd::PauseAll)
+                    }
+                    1 => self.backend.send(Cmd::Start),
+                    _ => {}
+                }
+            } else if self.selected.is_some()
+                && !ctx.memory(|m| m.any_popup_open())
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+            {
+                self.selected = None;
+            }
         }
         let dropped: Vec<_> = ctx.input(|i| {
             i.raw
@@ -134,13 +177,16 @@ impl eframe::App for App {
                     } else {
                         title.to_string()
                     };
-                    if navigation(ui, index, &text, self.page == index).clicked() {
+                    if navigation(ui, index, &text, self.page == index)
+                        .on_hover_text(format!("{}+{}", MOD_KEY, index + 1))
+                        .clicked()
+                    {
                         self.page = index;
                         self.selected = None;
                     }
                     ui.add_space(5.0);
                 }
-                if ctx.screen_rect().width() > 760.0 {
+                if ctx.screen_rect().width() > 800.0 && ui.available_height() > 185. {
                     ui.add_space(24.0);
                     ui.label(RichText::new("НЕДАВНИЕ ЗАПИСИ").small().weak());
                     for job in state
@@ -151,7 +197,11 @@ impl eframe::App for App {
                         .take(5)
                     {
                         let name = job.path.file_name().unwrap_or_default().to_string_lossy();
-                        if ui.button(name).clicked() {
+                        if ui
+                            .add(egui::Button::new(name.as_ref()).truncate())
+                            .on_hover_text(job.path.display().to_string())
+                            .clicked()
+                        {
                             self.selected = Some(job.id);
                             self.page = 2;
                             self.open_result(job, settings.timestamps);
@@ -159,23 +209,20 @@ impl eframe::App for App {
                     }
                 }
             });
-        if let Some(previous) = &self.previous {
+        if self.previous != state.completed {
+            self.previous = state.completed;
             if self.page == 1 {
-                if let Some(j) = state.jobs.iter().find(|j| {
-                    !j.versions.is_empty()
-                        && j.versions.len() > previous.get(&j.id).copied().unwrap_or_default()
-                }) {
-                    self.open_result(j, settings.timestamps);
+                if let Some((_, id)) = state.completed {
+                    if let Some(j) = state
+                        .jobs
+                        .iter()
+                        .find(|j| j.id == id && !j.versions.is_empty())
+                    {
+                        self.open_result(j, settings.timestamps);
+                    }
                 }
             }
         }
-        self.previous = Some(
-            state
-                .jobs
-                .iter()
-                .map(|j| (j.id, j.versions.len()))
-                .collect(),
-        );
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(9., 8.);
             if !state.message.is_empty() {
@@ -391,10 +438,21 @@ impl App {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            if primary(ui, "Запустить очередь", true) {
+            if primary(
+                ui,
+                "Запустить очередь",
+                jobs.iter().any(|(_, j)| j.status == "Ожидание")
+                    && !jobs.iter().any(|(_, j)| j.status == "Обработка"),
+            ) {
                 self.backend.send(Cmd::Start);
             }
-            if ui.button("Пауза всей очереди").clicked() {
+            if ui
+                .add_enabled(
+                    jobs.iter().any(|(_, j)| j.status == "Обработка"),
+                    egui::Button::new("Пауза всей очереди"),
+                )
+                .clicked()
+            {
                 self.backend.send(Cmd::PauseAll);
             }
         });
@@ -402,7 +460,9 @@ impl App {
             ui.add_space(10.);
             ui.push_id(j.id, |ui| {
                 card(ui, |ui| {
-                    ui.strong(j.path.file_name().unwrap_or_default().to_string_lossy());
+                    ui.strong(j.path.file_name().unwrap_or_default().to_string_lossy())
+                        .on_hover_text(j.path.display().to_string())
+                        .context_menu(|ui| file_actions(ui, j));
                     ui.weak(format!("{} · {}", models::MODELS[j.model].name, j.status));
                     if !j.detail.is_empty() {
                         ui.label(&j.detail);
@@ -462,7 +522,9 @@ impl App {
         }
         for j in state.jobs.iter().rev().filter(|j| !j.versions.is_empty()) {
             card(ui, |ui| {
-                ui.strong(j.path.file_name().unwrap_or_default().to_string_lossy());
+                ui.strong(j.path.file_name().unwrap_or_default().to_string_lossy())
+                    .on_hover_text(j.path.display().to_string())
+                    .context_menu(|ui| file_actions(ui, j));
                 ui.weak(format!("Версий — {}", j.versions.len()));
                 if !j.path.exists() {
                     ui.label("Исходный файл недоступен");
@@ -782,6 +844,15 @@ impl App {
             "Настройки",
             "Параметры сохраняются в папке Data рядом с приложением.",
         );
+        ui.collapsing("Горячие клавиши", |ui| {
+            ui.label(format!("{MOD_KEY}+O     Выбрать файлы"));
+            ui.label(format!("{MOD_KEY}+1 … 5     Перейти в раздел"));
+            ui.label(format!(
+                "{MOD_KEY}+Enter     Начать обработку или запустить / приостановить очередь"
+            ));
+            ui.label("Esc     Вернуться из результата в историю");
+        });
+        ui.add_space(8.);
         card(ui, |ui| {
             ui.strong("Интерфейс и распознавание");
             egui::ComboBox::from_label("Тема")
@@ -793,6 +864,15 @@ impl App {
                 });
             model_combo(ui, &mut s.model);
             language_combo(ui, &mut s.language, s.model);
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(
+                    &mut s.completion_sound,
+                    "Короткий звук по завершении очереди",
+                );
+                if ui.small_button("Прослушать").clicked() {
+                    crate::sound::play();
+                }
+            });
             ui.checkbox(&mut s.auto_start, "Начинать сразу при добавлении файлов");
             ui.checkbox(
                 &mut s.vad,
@@ -874,6 +954,24 @@ impl App {
                 }
             });
         });
+    }
+}
+const MOD_KEY: &str = if cfg!(target_os = "macos") {
+    "Cmd"
+} else {
+    "Ctrl"
+};
+fn file_actions(ui: &mut egui::Ui, j: &Job) {
+    if ui.button("Копировать путь").clicked() {
+        ui.ctx().copy_text(j.path.display().to_string());
+        ui.close_menu();
+    }
+    if let Some(t) = j.versions.last() {
+        if ui.button("Копировать последний готовый текст").clicked()
+        {
+            ui.ctx().copy_text(t.text.clone());
+            ui.close_menu();
+        }
     }
 }
 fn title(ui: &mut egui::Ui, name: &str, subtitle: &str) {
@@ -1006,4 +1104,55 @@ fn navigation(ui: &mut egui::Ui, index: usize, title: &str, selected: bool) -> e
         }
     }
     response
+}
+
+#[test]
+#[ignore = "Uses the installed system font and isolated backend"]
+fn scaled_navigation() -> anyhow::Result<()> {
+    use egui::{Key, Modifiers};
+    let data = root().join(format!("ui-check-{}", std::process::id()));
+    let mut app = App::new(Backend::new(data)?);
+    app.devices = Some(vec![("auto".into(), "Автоматически".into())]);
+    let ctx = egui::Context::default();
+    fonts(&ctx);
+    let modifiers = Modifiers {
+        command: true,
+        ctrl: !cfg!(target_os = "macos"),
+        mac_cmd: cfg!(target_os = "macos"),
+        ..Default::default()
+    };
+    for scale in [1.25, 1.5, 2.0] {
+        for (page, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]
+            .into_iter()
+            .enumerate()
+        {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(760., 500.),
+                )),
+                modifiers,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            for pressed in [true, false] {
+                input.events.push(egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                });
+            }
+            let out = ctx.run(input, |ctx| app.draw(ctx));
+            assert_eq!(app.page, page);
+            assert_eq!(out.pixels_per_point, scale);
+            assert!(!ctx.tessellate(out.shapes, scale).is_empty());
+        }
+    }
+    Ok(())
 }

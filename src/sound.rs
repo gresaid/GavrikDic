@@ -1,0 +1,77 @@
+pub fn play() {
+    let _ = std::thread::Builder::new()
+        .name("completion-sound".into())
+        .spawn(|| {
+            if !play_once() {
+                crate::diagnostic("SOUND_FAILED");
+            }
+        });
+}
+
+#[cfg(windows)]
+fn play_once() -> bool {
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn PlaySoundW(sound: *const u8, module: *mut std::ffi::c_void, flags: u32) -> i32;
+    }
+    const MEMORY_NO_DEFAULT: u32 = 0x0004 | 0x0002;
+    let wave = chime();
+    // Synchronous playback on this thread keeps the entire RIFF buffer alive.
+    unsafe { PlaySoundW(wave.as_ptr(), std::ptr::null_mut(), MEMORY_NO_DEFAULT) != 0 }
+}
+
+#[cfg(any(windows, test))]
+fn chime() -> Vec<u8> {
+    const RATE: u32 = 24000;
+    const SAMPLES: u32 = RATE * 160 / 1000;
+    let mut wav = Vec::with_capacity(44 + 2 * SAMPLES as usize);
+    wav.extend(b"RIFF");
+    wav.extend((36 + 2 * SAMPLES).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(RATE.to_le_bytes());
+    wav.extend((2 * RATE).to_le_bytes());
+    wav.extend(2u16.to_le_bytes());
+    wav.extend(16u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend((2 * SAMPLES).to_le_bytes());
+    for i in 0..SAMPLES {
+        let t = i as f32 / RATE as f32;
+        let phase = std::f32::consts::TAU * 880.0 * t;
+        let envelope = (t / 0.006).min(1.) * (1. - i as f32 / (SAMPLES - 1) as f32).powi(2);
+        let value = 6400. * envelope * (phase.sin() + 0.3 * (phase * 1.5).sin());
+        wav.extend((value as i16).to_le_bytes());
+    }
+    wav
+}
+
+#[cfg(target_os = "macos")]
+fn play_once() -> bool {
+    std::process::Command::new("/usr/bin/afplay")
+        .args(["-t", "0.2", "-v", "0.4", "/System/Library/Sounds/Tink.aiff"])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn play_once() -> bool {
+    false
+}
+
+#[test]
+fn short_pcm_has_silent_edges() {
+    let w = chime();
+    assert_eq!(w.len(), 44 + 3840 * 2);
+    assert_eq!(&w[44..46], &[0, 0]);
+    assert_eq!(&w[w.len() - 2..], &[0, 0]);
+    assert!(w[46..].iter().any(|v| *v != 0));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "Plays a short audible signal"]
+fn windows_playback() {
+    assert!(play_once());
+}
