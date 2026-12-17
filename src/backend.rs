@@ -71,6 +71,8 @@ pub struct Segment {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub vad: bool,
+    pub timestamp_format: TimestampFormat,
     pub device: String,
     pub unload_minutes: u32,
     pub model: usize,
@@ -86,6 +88,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            vad: true,
+            timestamp_format: TimestampFormat::Start,
             device: "auto".into(),
             unload_minutes: 5,
             model: 0,
@@ -120,12 +124,76 @@ pub(crate) fn clock(ms: u64) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimestampFormat {
+    Start,
+    Range,
+    Every30,
+    Every60,
+}
+
+impl TimestampFormat {
+    pub fn supported(self, t: &Transcript) -> bool {
+        !t.segments.is_empty()
+            && (self != Self::Range
+                || t.segments
+                    .iter()
+                    .all(|s| s.end_ms.is_some_and(|end| end >= s.start_ms)))
+    }
+}
+
+impl Transcript {
+    pub fn timed_text(&self, format: TimestampFormat) -> String {
+        let interval = match format {
+            TimestampFormat::Every30 => 30_000,
+            TimestampFormat::Every60 => 60_000,
+            _ => 0,
+        };
+        let ranges = format == TimestampFormat::Range && format.supported(self);
+        // Insert marks into the source text so missing or unmatched segments never erase words.
+        let mut result = String::with_capacity(self.text.len());
+        let mut remaining = self.text.as_str();
+        let mut previous = None;
+        for segment in &self.segments {
+            let phrase = segment.text.trim();
+            if phrase.is_empty() {
+                continue;
+            }
+            let Some(index) = remaining.find(phrase) else {
+                continue;
+            };
+            let start = segment.start_ms;
+            let prefix = &remaining[..index];
+            if previous.is_none_or(|last| start.saturating_sub(last) >= interval) {
+                result.push_str(prefix.trim_end());
+                if !result.is_empty() {
+                    result.push('\n');
+                }
+                result.push_str(&format!("[{}", clock(start)));
+                if let Some(end) = segment.end_ms.filter(|_| ranges) {
+                    result.push_str(&format!(" — {}", clock(end)));
+                }
+                result.push_str("] ");
+                previous = Some(start);
+            } else {
+                result.push_str(prefix);
+            }
+            result.push_str(phrase);
+            remaining = &remaining[index + phrase.len()..];
+        }
+        result.push_str(remaining);
+        result
+    }
+}
+
 fn export(
     t: &Transcript,
     language: &str,
     target: &Path,
     json: bool,
     times: bool,
+    format: TimestampFormat,
 ) -> Result<PathBuf> {
     let times = times && !t.segments.is_empty();
     let data = if json {
@@ -139,11 +207,7 @@ fn export(
         }
         serde_json::to_string_pretty(&value)?
     } else if times {
-        t.segments
-            .iter()
-            .map(|s| format!("[{}] {}", clock(s.start_ms), s.text))
-            .collect::<Vec<_>>()
-            .join("\n")
+        t.timed_text(format)
     } else {
         t.text.clone()
     };
@@ -155,6 +219,8 @@ fn export(
 
 #[derive(Default, Serialize, Deserialize)]
 struct Checkpoint {
+    #[serde(default)]
+    vad: Option<bool>,
     offset: u64,
     partial: Transcript,
     fingerprint: String,
@@ -203,6 +269,7 @@ impl Backend {
         let mut worker = Worker::load(root)?;
         crate::engine::set_idle_minutes(worker.settings.unload_minutes);
         crate::engine::set_device(&worker.settings.device);
+        crate::engine::set_vad(worker.settings.vad);
         let state = Arc::new(Mutex::new(Arc::new(worker.snapshot())));
         let (tx, rx) = mpsc::channel();
         let backend = Self {
@@ -362,6 +429,9 @@ impl Worker {
                 let tmp = path.with_extension("tmp");
                 fs::write(&tmp, toml::to_string_pretty(&settings)?)?;
                 fs::rename(tmp, path)?;
+                if self.active.is_none() && settings.vad != self.settings.vad {
+                    crate::engine::set_vad(settings.vad);
+                }
                 if settings.device != self.settings.device {
                     crate::engine::set_device(&settings.device);
                 }
@@ -495,7 +565,7 @@ impl Worker {
             .get(&id)
             .and_then(|l| l.get(v))
             .map_or("auto", String::as_str);
-        let output = export(t, lang, path, json, times)?;
+        let output = export(t, lang, path, json, times, self.settings.timestamp_format)?;
         self.message = format!("Сохранено в {}", output.display());
         Ok(())
     }
@@ -536,6 +606,7 @@ impl Worker {
             let path = j.path.clone();
             let language = j.language.clone();
             let offset = cp.offset;
+            crate::engine::set_vad(*cp.vad.get_or_insert(self.settings.vad));
             self.timing = Some((std::time::Instant::now(), offset));
             let tx = tx.clone();
             std::thread::spawn(move || {
@@ -648,6 +719,8 @@ mod tests {
     fn old_settings_use_five_minute_timeout() -> Result<()> {
         let settings: Settings = toml::from_str("model = 3")?;
         assert_eq!(settings.unload_minutes, 5);
+        assert!(settings.vad);
+        assert!(settings.timestamp_format == TimestampFormat::Start);
         assert_eq!(settings.device, "auto");
         assert_eq!(settings.model, 3);
         Ok(())
@@ -677,6 +750,36 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn timed_text_keeps_missing_words_and_uses_real_boundaries() {
+        use TimestampFormat::*;
+        let mut t = Transcript {
+            text: "До раз два три после".into(),
+            segments: [(1_000, "раз"), (32_000, "два"), (66_000, "три")]
+                .into_iter()
+                .map(|(start_ms, text)| Segment {
+                    start_ms,
+                    end_ms: Some(start_ms + 1000),
+                    text: text.into(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            t.timed_text(Every60),
+            "До\n[00:00:01] раз два\n[00:01:06] три после"
+        );
+        assert_eq!(
+            t.timed_text(Every30),
+            "До\n[00:00:01] раз\n[00:00:32] два\n[00:01:06] три после"
+        );
+        assert!(t.timed_text(Range).contains("[00:00:01 — 00:00:02] раз"));
+        t.segments[1].end_ms = None;
+        t.segments[1].text = "unknown".into();
+        assert!(!Range.supported(&t));
+        assert_eq!(t.timed_text(Range), t.timed_text(Start));
+        assert!(t.timed_text(Start).contains("раз два"));
+    }
+    #[test]
     fn export_preserves_existing_file_and_omits_missing_timing() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("gavrik-export-{}", std::process::id()));
         fs::create_dir(&dir)?;
@@ -684,8 +787,15 @@ mod tests {
             text: "Тест".into(),
             ..Default::default()
         };
-        let first = export(&t, "auto", &dir.join("lecture.01.json"), true, true)?;
-        let second = export(&t, "ru", &first, true, true)?;
+        let first = export(
+            &t,
+            "auto",
+            &dir.join("lecture.01.json"),
+            true,
+            true,
+            TimestampFormat::Start,
+        )?;
+        let second = export(&t, "ru", &first, true, true, TimestampFormat::Range)?;
         assert_eq!(second, dir.join("lecture.01 (1).json"));
         let value: serde_json::Value = serde_json::from_slice(&fs::read(&first)?)?;
         assert!(value.get("segments").is_none() && value["language"].is_null());
@@ -701,7 +811,13 @@ mod tests {
         let mut worker = Worker::load(dir.clone())?;
         worker.command(Cmd::Add(vec![dir.join("sample.wav")]))?;
         worker.job(1)?.status = "Обработка".into();
-        worker.queue.checkpoints.insert(1, Checkpoint::default());
+        worker.queue.checkpoints.insert(
+            1,
+            Checkpoint {
+                vad: Some(false),
+                ..Default::default()
+            },
+        );
         worker.block(
             1,
             4200,
@@ -715,6 +831,7 @@ mod tests {
         drop(worker);
         let worker = Worker::load(dir.clone())?;
         assert_eq!(worker.queue.checkpoints[&1].offset, 4200);
+        assert_eq!(worker.queue.checkpoints[&1].vad, Some(false));
         assert_eq!(worker.queue.jobs[0].status, "Пауза");
         assert!(worker.snapshot().jobs[0].versions.is_empty());
         drop(worker);

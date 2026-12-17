@@ -97,7 +97,7 @@ fn main() -> anyhow::Result<()> {
         for pass in 1..=2 {
             let start = std::time::Instant::now();
             engine::run(&path, index, "auto", 0, |_, _, t| {
-                if pass == 1 {
+                if pass == 1 && !t.text.is_empty() {
                     println!("{} | {} segments", t.text, t.segments.len());
                 }
                 true

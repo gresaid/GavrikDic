@@ -15,6 +15,12 @@ try {
     $out = "target/package-$([guid]::NewGuid())"
     $installed = 'dist/GavrikDic'
     New-Item -ItemType Directory -Force "$installed/Bin","$out/Bin/Backends" | Out-Null
+    $vad = "assets/silero-vad-v6.2-F32.gguf"
+    if (!(Test-Path -LiteralPath $vad)) {
+        Invoke-WebRequest -Uri 'https://huggingface.co/handy-computer/silero-vad-v6.2-gguf/resolve/a9b2d61c20ae4ddf3644edb34969e8185a485448/silero-vad-v6.2-F32.gguf' -OutFile $vad
+    }
+    if ((Get-FileHash -LiteralPath $vad).Hash -ne '0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6') { throw 'Invalid Silero VAD checksum' }
+    Copy-Item -LiteralPath $vad,'assets/SILERO-LICENSE.txt','assets/SILERO-NOTICE.txt' -Destination "$out/Bin/"
     foreach ($name in 'ggml.dll','ggml-base.dll','transcribe.dll') {
         Copy-Item -LiteralPath "target/release/$name" "$out/"
     }
@@ -54,7 +60,8 @@ try {
     Compress-Archive -Path "$out/GavrikDic.exe","$out/Bin","$out/*.dll" -DestinationPath dist/GavrikDic-Windows-x64.zip -Force
     $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path 'dist/GavrikDic-Windows-x64.zip'))
     try {
-        if ($archive.Entries.FullName -match '(^Data[/\\]|\.gguf|\.db$|\.log$|cuda\.dll$|cublas)') {
+        if ($archive.Entries.FullName -notcontains "Bin/silero-vad-v6.2-F32.gguf") { throw "Missing detector" }
+        if (($archive.Entries.FullName -ne "Bin/silero-vad-v6.2-F32.gguf") -match '(^Data[/\\]|\.gguf|\.db$|\.log$|cuda\.dll$|cublas)') {
             throw 'Unexpected data in the portable archive'
         }
     } finally {

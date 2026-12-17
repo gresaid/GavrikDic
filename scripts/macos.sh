@@ -8,6 +8,14 @@ cargo build --release --locked
 app=dist/mac/GavrikDic.app
 mkdir -p "$app/Contents/MacOS"
 cp target/release/gavrikdic "$app/Contents/MacOS/GavrikDic"
+vad=assets/silero-vad-v6.2-F32.gguf
+if [ ! -f "$vad" ]; then
+  curl -fL 'https://huggingface.co/handy-computer/silero-vad-v6.2-gguf/resolve/a9b2d61c20ae4ddf3644edb34969e8185a485448/silero-vad-v6.2-F32.gguf' -o "$vad"
+fi
+echo "0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6  $vad" | shasum -a 256 -c -
+cp "$vad" "$app/Contents/MacOS/"
+mkdir -p "$app/Contents/Resources"
+cp assets/SILERO-*.txt "$app/Contents/Resources/"
 for tool in ffmpeg ffprobe; do
   bin="$FFMPEG_BIN/$tool"
   lipo -verify_arch arm64 "$bin"

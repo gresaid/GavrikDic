@@ -53,6 +53,10 @@ fn duration(path: &Path) -> Option<f32> {
         .ok()?;
     (secs > 0.).then_some(secs * 1000.)
 }
+mod vad;
+pub fn set_vad(enabled: bool) {
+    vad::set_enabled(enabled)
+}
 const RATE: usize = 16000;
 const BLOCK: usize = RATE * 28;
 // A substantial pause lets auto-detection reconsider the language.
@@ -271,6 +275,7 @@ fn transcribe(
         timestamps: caps.max_timestamp_kind,
         ..Default::default()
     };
+    let mut detector = vad::open()?;
     let total = duration(path);
     let mut child = tool("ffmpeg")
         .args([
@@ -309,70 +314,95 @@ fn transcribe(
             if pcm.is_empty() {
                 break;
             }
-            let n = if language == "auto" {
-                speech_boundary(&pcm).unwrap_or_else(|| boundary(&pcm))
+            let (consumed, ranges) = if let Some(detector) = &mut detector {
+                vad::plan(detector, &pcm)?
             } else {
-                boundary(&pcm)
+                let n = if language == "auto" {
+                    speech_boundary(&pcm).unwrap_or_else(|| boundary(&pcm))
+                } else {
+                    boundary(&pcm)
+                };
+                (n, vec![0..n])
             };
-            let output = session.run(&pcm[..n], &opts)?;
-            let mut segments = vec![];
-            if output.timestamp_kind != TimestampKind::None {
-                for seg in &output.segments {
-                    if seg.t0_ms >= 0 && !seg.text.trim().is_empty() {
+            let base = pos;
+            let stop = base + consumed as u64 / 16;
+            for range in ranges {
+                pos = base + range.start as u64 / 16;
+                let next = base + range.end as u64 / 16;
+                let output = session.run(&pcm[range], &opts)?;
+                let mut segments = vec![];
+                if output.timestamp_kind != TimestampKind::None {
+                    for seg in &output.segments {
+                        if seg.t0_ms >= 0 && !seg.text.trim().is_empty() {
+                            segments.push(Segment {
+                                start_ms: pos + seg.t0_ms as u64,
+                                end_ms: (seg.t1_ms >= seg.t0_ms).then(|| pos + seg.t1_ms as u64),
+                                text: seg.text.trim().into(),
+                            });
+                        }
+                    }
+                }
+                if segments.is_empty()
+                    && output.timestamp_kind != TimestampKind::None
+                    && !output.text.trim().is_empty()
+                {
+                    let span = output
+                        .words
+                        .iter()
+                        .map(|x| (x.t0_ms, x.t1_ms))
+                        .filter(|x| x.0 >= 0)
+                        .chain(
+                            output
+                                .tokens
+                                .iter()
+                                .map(|x| (x.t0_ms, x.t1_ms))
+                                .filter(|x| x.0 >= 0),
+                        )
+                        .fold(None, |acc: Option<(i64, i64)>, (a, b)| {
+                            Some(acc.map_or((a, b), |(l, r)| (l.min(a), r.max(b))))
+                        });
+                    if let Some((a, b)) = span {
                         segments.push(Segment {
-                            start_ms: pos + seg.t0_ms as u64,
-                            end_ms: (seg.t1_ms >= seg.t0_ms).then(|| pos + seg.t1_ms as u64),
-                            text: seg.text.trim().into(),
+                            start_ms: pos + a as u64,
+                            end_ms: (b >= a).then(|| pos + b as u64),
+                            text: output.text.trim().into(),
                         });
                     }
                 }
-            }
-            if segments.is_empty()
-                && output.timestamp_kind != TimestampKind::None
-                && !output.text.trim().is_empty()
-            {
-                let span = output
-                    .words
-                    .iter()
-                    .map(|x| (x.t0_ms, x.t1_ms))
-                    .filter(|x| x.0 >= 0)
-                    .chain(
-                        output
-                            .tokens
-                            .iter()
-                            .map(|x| (x.t0_ms, x.t1_ms))
-                            .filter(|x| x.0 >= 0),
-                    )
-                    .fold(None, |acc: Option<(i64, i64)>, (a, b)| {
-                        Some(acc.map_or((a, b), |(l, r)| (l.min(a), r.max(b))))
-                    });
-                if let Some((a, b)) = span {
-                    segments.push(Segment {
-                        start_ms: pos + a as u64,
-                        end_ms: (b >= a).then(|| pos + b as u64),
-                        text: output.text.trim().into(),
-                    });
+
+                // Decoders may pad the last frame. Keep native marks within the audio.
+                let limit = total
+                    .map_or(next, |ms| next.min(ms.round() as u64))
+                    .max(pos);
+                for segment in &mut segments {
+                    segment.start_ms = segment.start_ms.min(limit);
+                    segment.end_ms = segment.end_ms.map(|t| t.min(limit));
+                }
+                pos = next;
+                let t = Transcript {
+                    model,
+                    text: output.text.trim().into(),
+                    segments,
+                };
+                if !callback(pos, total.map_or(0., |d| (pos as f32 / d).min(0.999)), t) {
+                    return Ok(false);
                 }
             }
-            let next = pos + (n as u64 * 1000) / RATE as u64;
-            // Decoders may pad the last frame. Keep native marks within the audio.
-            let limit = total
-                .map_or(next, |ms| next.min(ms.round() as u64))
-                .max(pos);
-            for segment in &mut segments {
-                segment.start_ms = segment.start_ms.min(limit);
-                segment.end_ms = segment.end_ms.map(|t| t.min(limit));
+            // Account for silence in the source clock and in resumable progress.
+            if pos < stop {
+                pos = stop;
+                if !callback(
+                    pos,
+                    total.map_or(0., |d| (pos as f32 / d).min(0.999)),
+                    Transcript {
+                        model,
+                        ..Default::default()
+                    },
+                ) {
+                    return Ok(false);
+                }
             }
-            pos = next;
-            let t = Transcript {
-                model,
-                text: output.text.trim().into(),
-                segments,
-            };
-            if !callback(pos, total.map_or(0., |d| (pos as f32 / d).min(0.999)), t) {
-                return Ok(false);
-            }
-            pcm.drain(..n);
+            pcm.drain(..consumed);
         }
         ensure!(pos > 0, "Нет звуковой дорожки");
         Ok(true)
@@ -394,4 +424,47 @@ fn split_at_pause() {
     samples[22 * RATE..23 * RATE].fill(0.);
     assert!((22 * RATE..23 * RATE).contains(&boundary(&samples)));
     assert_eq!(boundary(&samples[..100]), 100);
+}
+
+#[test]
+#[ignore = "Requires GAVRIK_TEST_MEDIA with separated speech and GigaAM"]
+fn resume_between_utterances() -> Result<()> {
+    let path = std::path::PathBuf::from(std::env::var_os("GAVRIK_TEST_MEDIA").unwrap());
+    set_vad(true);
+    set_device("cpu");
+    let mut reference = vec![];
+    run(&path, 3, "auto", 0, |_, _, chunk| {
+        if !chunk.text.is_empty() {
+            reference.push(chunk.text);
+        }
+        true
+    })?;
+    assert!(reference.len() >= 2);
+    let mut checkpoint = 0;
+    let mut resumed = vec![];
+    run(&path, 3, "auto", 0, |next, _, chunk| {
+        if chunk.text.is_empty() {
+            return true;
+        }
+        checkpoint = next;
+        resumed.push(chunk.text);
+        false
+    })?;
+    assert!(checkpoint > 0);
+    run(&path, 3, "auto", checkpoint, |_, _, chunk| {
+        assert!(chunk.segments.iter().all(|s| s.start_ms >= checkpoint));
+        if !chunk.text.is_empty() {
+            resumed.push(chunk.text)
+        }
+        true
+    })?;
+    let words = |v: Vec<String>| {
+        v.join(" ")
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    assert_eq!(words(reference), words(resumed));
+    Ok(())
 }

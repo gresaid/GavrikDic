@@ -216,6 +216,31 @@ impl eframe::App for App {
         ));
     }
 }
+fn timestamp_combo(
+    ui: &mut egui::Ui,
+    format: &mut TimestampFormat,
+    transcript: Option<&Transcript>,
+) {
+    use TimestampFormat::*;
+    let choices = [
+        (Start, "Начало фразы"),
+        (Range, "Начало и конец"),
+        (Every30, "Каждые 30 секунд"),
+        (Every60, "Каждую минуту"),
+    ];
+    let available = |f: TimestampFormat| transcript.is_none_or(|t| f.supported(t));
+    let mut current = if available(*format) { *format } else { Start };
+    let label = choices.iter().find(|(f, _)| *f == current).unwrap().1;
+    egui::ComboBox::from_label("Формат TXT")
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            for (choice, label) in choices {
+                if available(choice) && ui.selectable_value(&mut current, choice, label).clicked() {
+                    *format = choice;
+                }
+            }
+        });
+}
 fn model_combo(ui: &mut egui::Ui, model: &mut usize) {
     *model = (*model).min(models::MODELS.len() - 1);
     egui::ComboBox::from_label("Модель")
@@ -339,6 +364,9 @@ impl App {
         language_combo(ui, &mut s.language, s.model);
         ui.checkbox(&mut s.auto_export, "Автоматически экспортировать результат");
         ui.checkbox(&mut s.timestamps, "Тайм-коды при наличии");
+        if s.timestamps {
+            timestamp_combo(ui, &mut s.timestamp_format, None);
+        }
         ui.add_space(14.);
         if !model_dir().join(models::MODELS[s.model].file).is_file() {
             ui.label("Выбранная модель ещё не установлена.");
@@ -467,18 +495,17 @@ impl App {
                 }
             });
         let t = &j.versions[self.version];
+        if t.text.trim().is_empty() {
+            ui.label("Речь не распознана. Если на записи слышен голос, попробуйте отключить VAD в настройках и повторить обработку.");
+        }
         if !t.segments.is_empty() {
             ui.checkbox(&mut self.show_timestamps, "Показывать тайм-коды");
         }
         let times = self.show_timestamps && !t.segments.is_empty();
         let timed;
         let displayed = if times {
-            timed = t
-                .segments
-                .iter()
-                .map(|seg| format!("[{}] {}", clock(seg.start_ms), seg.text))
-                .collect::<Vec<_>>()
-                .join("\n");
+            timestamp_combo(ui, &mut s.timestamp_format, Some(t));
+            timed = t.timed_text(s.timestamp_format);
             timed.as_str()
         } else {
             t.text.as_str()
@@ -767,6 +794,11 @@ impl App {
             model_combo(ui, &mut s.model);
             language_combo(ui, &mut s.language, s.model);
             ui.checkbox(&mut s.auto_start, "Начинать сразу при добавлении файлов");
+            ui.checkbox(
+                &mut s.vad,
+                "Определять речь и пропускать тишину (Silero VAD)",
+            );
+            ui.weak("Настройка применяется к новым запускам. При продолжении сохраняется прежний режим VAD.");
         });
         ui.add_space(14.);
         card(ui, |ui| {
@@ -823,6 +855,9 @@ impl App {
                 ui.selectable_value(&mut s.json, true, "JSON");
             });
             ui.checkbox(&mut s.timestamps, "Включать тайм-коды при наличии");
+            if s.timestamps {
+                timestamp_combo(ui, &mut s.timestamp_format, None);
+            }
             ui.checkbox(&mut s.add_model, "Добавлять модель в имя файла");
             ui.weak(s.output.as_ref().map_or_else(
                 || "Рядом с исходным файлом".into(),
