@@ -1066,6 +1066,7 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "eframe",
+ "find-msvc-tools",
  "fontdb",
  "fs2",
  "reqwest",

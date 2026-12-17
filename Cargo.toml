@@ -19,3 +19,5 @@ fs2 = "0.4"
 
 [features]
 dynamic-backends = ["transcribe-cpp/dynamic-backends"]
+[build-dependencies]
+find-msvc-tools = "0.1"

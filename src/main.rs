@@ -114,6 +114,9 @@ fn main() -> anyhow::Result<()> {
     let backend = Backend::new(data)?;
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!(
+                "../assets/GavrikDic.png"
+            ))?)
             .with_inner_size([1000., 680.])
             .with_min_inner_size([760., 500.]),
         ..Default::default()
