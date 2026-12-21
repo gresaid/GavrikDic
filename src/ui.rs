@@ -85,12 +85,13 @@ impl App {
     }
 }
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.draw(ctx);
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        self.draw(ui);
     }
 }
 impl App {
-    fn draw(&mut self, ctx: &egui::Context) {
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         if let Some(result) = self
             .install_result
             .as_ref()
@@ -108,13 +109,13 @@ impl App {
         }
         let state = self.backend.snapshot();
         let mut settings = state.settings.clone();
-        self.updates.poll(ctx, settings.check_updates);
+        self.updates.poll(&ctx, settings.check_updates);
         match settings.theme.as_str() {
             "Светлая" => ctx.set_theme(egui::ThemePreference::Light),
             "Тёмная" => ctx.set_theme(egui::ThemePreference::Dark),
             _ => ctx.set_theme(egui::ThemePreference::System),
         }
-        if !ctx.wants_keyboard_input() {
+        if !ctx.egui_wants_keyboard_input() {
             use egui::Key;
             let key = |k| ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, k));
             for (page, k) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]
@@ -146,7 +147,7 @@ impl App {
                     _ => {}
                 }
             } else if self.selected.is_some()
-                && !ctx.memory(|m| m.any_popup_open())
+                && !ctx.any_popup_open()
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
             {
                 self.selected = None;
@@ -156,16 +157,17 @@ impl App {
             i.raw
                 .dropped_files
                 .iter()
-                .filter_map(|f| f.path.clone())
+                .map(|f| f.path().to_path_buf())
+                .filter(|path| !path.as_os_str().is_empty())
                 .collect()
         });
         if !dropped.is_empty() {
             self.accept(dropped, &settings);
         }
-        egui::SidePanel::left("navigation")
+        egui::Panel::left("navigation")
             .resizable(false)
-            .default_width(205.0)
-            .show(ctx, |ui| {
+            .default_size(205.0)
+            .show(ui, |ui| {
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     ui.image((self.logo.id(), egui::Vec2::splat(28.)));
@@ -202,7 +204,7 @@ impl App {
                     }
                     ui.add_space(5.0);
                 }
-                if ctx.screen_rect().width() > 800.0 && ui.available_height() > 185. {
+                if ctx.content_rect().width() > 800.0 && ui.available_height() > 185. {
                     ui.add_space(24.0);
                     ui.label(RichText::new("НЕДАВНИЕ ЗАПИСИ").small().weak());
                     for job in state
@@ -239,7 +241,7 @@ impl App {
                 }
             }
         }
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(9., 8.);
             self.updates.banner(ui);
             if !state.message.is_empty() {
@@ -1020,13 +1022,13 @@ const MOD_KEY: &str = if cfg!(target_os = "macos") {
 fn file_actions(ui: &mut egui::Ui, j: &Job) {
     if ui.button("Копировать путь").clicked() {
         ui.ctx().copy_text(j.path.display().to_string());
-        ui.close_menu();
+        ui.close();
     }
     if let Some(t) = j.versions.last() {
         if ui.button("Копировать последний готовый текст").clicked()
         {
             ui.ctx().copy_text(t.text.clone());
-            ui.close_menu();
+            ui.close();
         }
     }
 }
@@ -1090,9 +1092,7 @@ fn navigation(ui: &mut egui::Ui, index: usize, title: &str, selected: bool) -> e
             + 44.,
     );
     let (rect, response) = ui.allocate_exact_size(vec2(width, 34.), egui::Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, title)
-    });
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, title));
     let style = ui.style().interact_selectable(&response, selected);
     let painter = ui.painter();
     if selected || response.hovered() || response.has_focus() {
@@ -1189,7 +1189,7 @@ fn scaled_navigation() -> anyhow::Result<()> {
                     egui::Pos2::ZERO,
                     egui::vec2(760., 500.),
                 )),
-                modifiers,
+                events: vec![egui::Event::ModifiersChanged(modifiers)],
                 ..Default::default()
             };
             input
@@ -1206,7 +1206,8 @@ fn scaled_navigation() -> anyhow::Result<()> {
                     modifiers,
                 });
             }
-            let out = ctx.run(input, |ctx| app.draw(ctx));
+            let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+            out.textures_delta.clear();
             assert_eq!(app.page, page);
             assert_eq!(out.pixels_per_point, scale);
             assert!(!ctx.tessellate(out.shapes, scale).is_empty());

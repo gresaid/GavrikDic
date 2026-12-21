@@ -1,12 +1,12 @@
 [package]
 name = "gavrikdic"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 
 [dependencies]
 anyhow = "1"
 semver = "1"
-eframe = {version="0.31", default-features=false, features=["glow","default_fonts"]}
+eframe = {version="0.38", default-features=false, features=["glow","default_fonts","clipboard","links"]}
 rfd = "0.15"
 reqwest = { version="0.12",default-features=false, features=["blocking","rustls-tls"] }
 sha2 = "0.10"
