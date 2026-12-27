@@ -5,6 +5,62 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+const LIGHT_INK: Color32 = Color32::from_rgb(0x1a, 0x1c, 0x1f);
+const ACCENT: Color32 = Color32::from_rgb(0x3a, 0x83, 0xf7);
+
+fn theme_visuals(theme: egui::Theme) -> egui::Visuals {
+    let mut visuals = match theme {
+        egui::Theme::Light => {
+            let mut light = egui::Visuals::light();
+            light.panel_fill = Color32::WHITE;
+            light.window_stroke.color = Color32::from_gray(226);
+            light.weak_text_color = Some(Color32::from_gray(98));
+            light.hyperlink_color = Color32::from_rgb(27, 91, 181);
+            light.error_fg_color = Color32::from_rgb(0xba, 0x26, 0x23);
+            light.selection.bg_fill = Color32::from_rgb(224, 237, 255);
+            light.selection.stroke.color = LIGHT_INK;
+            light.widgets.inactive.weak_bg_fill = Color32::from_gray(246);
+            light.widgets.hovered.weak_bg_fill = Color32::from_gray(237);
+            light
+        }
+        egui::Theme::Dark => {
+            let mut dark = egui::Visuals::dark();
+            dark.panel_fill = Color32::from_gray(0x18);
+            dark.window_stroke.color = Color32::from_gray(48);
+            dark.weak_text_color = Some(Color32::from_gray(170));
+            dark.hyperlink_color = Color32::from_rgb(125, 175, 255);
+            dark.error_fg_color = Color32::from_rgb(0xfa, 0x42, 0x3e);
+            dark.extreme_bg_color = Color32::from_gray(19);
+            dark.selection.bg_fill = Color32::from_rgb(32, 58, 98);
+            dark.selection.stroke.color = Color32::WHITE;
+            dark.widgets.inactive.weak_bg_fill = Color32::from_gray(37);
+            dark.widgets.hovered.weak_bg_fill = Color32::from_gray(48);
+            dark
+        }
+    };
+    visuals.window_fill = visuals.panel_fill;
+    visuals.window_corner_radius = egui::CornerRadius::same(10);
+    visuals.menu_corner_radius = egui::CornerRadius::same(10);
+    visuals.text_cursor.stroke.color = ACCENT;
+
+    let widgets = &mut visuals.widgets;
+    widgets.noninteractive.bg_stroke = visuals.window_stroke;
+    widgets.active.weak_bg_fill = visuals.selection.bg_fill;
+    widgets.active.bg_stroke.color = ACCENT;
+    widgets.open.weak_bg_fill = widgets.hovered.weak_bg_fill;
+    for widget in [
+        &mut widgets.noninteractive,
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+        &mut widgets.open,
+    ] {
+        widget.fg_stroke.color = visuals.selection.stroke.color;
+        widget.corner_radius = egui::CornerRadius::same(8);
+    }
+    visuals
+}
+
 pub struct App {
     updates: updates::Updates,
     #[cfg(all(windows, feature = "dynamic-backends"))]
@@ -30,6 +86,9 @@ pub struct App {
 }
 impl App {
     pub fn new(backend: Backend, ctx: &egui::Context) -> Self {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_visuals_of(theme, theme_visuals(theme));
+        }
         let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/GavrikDic-64.png"))
             .expect("embedded logo");
         let image = egui::ColorImage::from_rgba_unmultiplied(
@@ -115,6 +174,7 @@ impl App {
             "Тёмная" => ctx.set_theme(egui::ThemePreference::Dark),
             _ => ctx.set_theme(egui::ThemePreference::System),
         }
+        ui.set_style(ctx.global_style());
         if !ctx.egui_wants_keyboard_input() {
             use egui::Key;
             let key = |k| ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, k));
@@ -1051,8 +1111,8 @@ fn card(ui: &mut egui::Ui, draw: impl FnOnce(&mut egui::Ui)) {
 fn primary(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
     ui.add_enabled(
         enabled,
-        egui::Button::new(RichText::new(label).color(Color32::WHITE))
-            .fill(Color32::from_rgb(35, 100, 212))
+        egui::Button::new(RichText::new(label).color(LIGHT_INK))
+            .fill(ACCENT)
             .min_size(egui::vec2(105., 32.)),
     )
     .clicked()
@@ -1099,12 +1159,7 @@ fn navigation(ui: &mut egui::Ui, index: usize, title: &str, selected: bool) -> e
         painter.rect_filled(rect, 8., style.weak_bg_fill);
     }
     if response.has_focus() {
-        painter.rect_stroke(
-            rect,
-            8.,
-            ui.visuals().selection.stroke,
-            egui::StrokeKind::Inside,
-        );
+        painter.rect_stroke(rect, 8., Stroke::new(1., ACCENT), egui::StrokeKind::Inside);
     }
     let color = style.text_color();
     let y = rect.center().y;
@@ -1179,7 +1234,16 @@ fn scaled_navigation() -> anyhow::Result<()> {
         mac_cmd: cfg!(target_os = "macos"),
         ..Default::default()
     };
-    for scale in [1.25, 1.5, 2.0] {
+    for (scale, theme, surface, ink) in [
+        (1.25, egui::Theme::Light, Color32::WHITE, LIGHT_INK),
+        (
+            1.5,
+            egui::Theme::Dark,
+            Color32::from_gray(0x18),
+            Color32::WHITE,
+        ),
+        (2.0, egui::Theme::Light, Color32::WHITE, LIGHT_INK),
+    ] {
         for (page, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]
             .into_iter()
             .enumerate()
@@ -1190,6 +1254,7 @@ fn scaled_navigation() -> anyhow::Result<()> {
                     egui::vec2(760., 500.),
                 )),
                 events: vec![egui::Event::ModifiersChanged(modifiers)],
+                system_theme: Some(theme),
                 ..Default::default()
             };
             input
@@ -1206,7 +1271,12 @@ fn scaled_navigation() -> anyhow::Result<()> {
                     modifiers,
                 });
             }
-            let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+            let mut out = ctx.run_ui(input, |ui| {
+                app.draw(ui);
+                assert_eq!(ctx.theme(), theme);
+                assert_eq!(ui.visuals().panel_fill, surface);
+                assert_eq!(ui.visuals().text_color(), ink);
+            });
             out.textures_delta.clear();
             assert_eq!(app.page, page);
             assert_eq!(out.pixels_per_point, scale);
